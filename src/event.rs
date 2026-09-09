@@ -21,19 +21,8 @@ pub fn map_key_event(
         return Some(Action::Quit);
     }
 
-    if key
-        .modifiers
-        .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
-        && key.code == KeyCode::Enter
-    {
-        return Some(Action::RunBufferTransaction);
-    }
-
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Enter {
-        return Some(Action::RunQuery);
-    }
-
     if help_visible {
+        *sequence = None;
         return match key.code {
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::F(1) => {
                 Some(Action::ToggleHelp)
@@ -43,7 +32,9 @@ pub fn map_key_event(
     }
 
     if overlay_active {
+        *sequence = None;
         return match (key.modifiers, key.code) {
+            (modifiers, KeyCode::Enter) if modifiers.contains(KeyModifiers::CONTROL) => None,
             (_, KeyCode::Esc) => Some(Action::OverlayCancel),
             (_, KeyCode::Enter) => Some(Action::OverlayAccept),
             (_, KeyCode::Backspace) => Some(Action::OverlayBackspace),
@@ -66,22 +57,44 @@ pub fn map_key_event(
         };
     }
 
-    if mode == Mode::Normal {
-        if *sequence == Some(' ') && key.code == KeyCode::Char('e') {
+    let mode = if focus == Focus::Editor {
+        mode
+    } else {
+        Mode::Normal
+    };
+    if key.code == KeyCode::F(1) {
+        *sequence = None;
+        return Some(Action::ToggleHelp);
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        let shared = match key.code {
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                Some(Action::RunBufferTransaction)
+            }
+            KeyCode::Enter => Some(Action::RunQuery),
+            KeyCode::Char('h') | KeyCode::Left => Some(Action::FocusLeft),
+            KeyCode::Char('l') | KeyCode::Right => Some(Action::FocusRight),
+            KeyCode::Char('k') | KeyCode::Up => Some(Action::FocusUp),
+            KeyCode::Char('j') | KeyCode::Down => Some(Action::FocusDown),
+            KeyCode::Char('s') => Some(Action::SaveQuery),
+            _ => None,
+        };
+        if shared.is_some() {
             *sequence = None;
-            return Some(Action::ToggleExplorer);
+            return shared;
         }
-        if key.code == KeyCode::Char(' ') {
+    }
+    if mode == Mode::Normal {
+        if matches!(*sequence, Some(' ' | 'f' | 'b' | 'D')) {
+            return map_leader_key(key, sequence);
+        }
+        if key.code == KeyCode::Char(' ') && key.modifiers.is_empty() {
             *sequence = Some(' ');
             return None;
         }
     }
 
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
-        return Some(Action::SaveQuery);
-    }
-
-    if mode == Mode::Insert && key.code == KeyCode::Tab {
+    if mode == Mode::Insert && key.code == KeyCode::Tab && key.modifiers.is_empty() {
         return Some(Action::AcceptCompletion);
     }
 
@@ -104,6 +117,19 @@ pub fn map_key_event(
         );
     }
 
+    if focus != Focus::Editor
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        *sequence = None;
+        return match key.code {
+            KeyCode::Char('n') if key.modifiers == KeyModifiers::CONTROL => Some(Action::MoveDown),
+            KeyCode::Char('p') if key.modifiers == KeyModifiers::CONTROL => Some(Action::MoveUp),
+            _ => None,
+        };
+    }
+
     if focus == Focus::Results {
         if let Some(pending) = sequence.take() {
             match (pending, key.code) {
@@ -120,6 +146,9 @@ pub fn map_key_event(
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(Action::MoveUp)
             }
+            KeyCode::Char('p') if key.modifiers.is_empty() => Some(Action::PreviewInspectedTable),
+            KeyCode::Char('[') => Some(Action::PreviousInspectorSection),
+            KeyCode::Char(']') => Some(Action::NextInspectorSection),
             KeyCode::Char('y') => {
                 *sequence = Some('y');
                 Some(Action::YankResultCell)
@@ -172,10 +201,6 @@ pub fn map_key_event(
             KeyCode::Char('n') if focus == Focus::Editor => Some(Action::NewQueryTab),
             KeyCode::Char('n') => Some(Action::MoveDown),
             KeyCode::Char('p') => Some(Action::MoveUp),
-            KeyCode::Char('h') | KeyCode::Left => Some(Action::FocusLeft),
-            KeyCode::Char('l') | KeyCode::Right => Some(Action::FocusRight),
-            KeyCode::Char('k') | KeyCode::Up => Some(Action::FocusUp),
-            KeyCode::Char('j') | KeyCode::Down => Some(Action::FocusDown),
             _ => None,
         };
     }
@@ -221,32 +246,7 @@ pub fn map_key_event(
     }
 
     if let Some(pending) = sequence.take() {
-        if pending == ' ' && key.code == KeyCode::Char('f') {
-            *sequence = Some('f');
-            return None;
-        }
-        if pending == ' ' && key.code == KeyCode::Char('b') {
-            *sequence = Some('b');
-            return None;
-        }
-        if pending == ' ' && key.code == KeyCode::Char('d') {
-            *sequence = Some('D');
-            return None;
-        }
         return match (pending, key.code) {
-            (' ', KeyCode::Char('r')) => Some(Action::RunQuery),
-            (' ', KeyCode::Char('R')) => Some(Action::RunBufferTransaction),
-            (' ', KeyCode::Char('n')) => Some(Action::NewQueryTab),
-            (' ', KeyCode::Char('e')) => Some(Action::ToggleExplorer),
-            (' ', KeyCode::Char('?')) => Some(Action::ToggleHelp),
-            ('f', KeyCode::Char('f')) => Some(Action::OpenSavedQueryFinder),
-            ('f', KeyCode::Char('h')) => Some(Action::OpenHistoryFinder),
-            ('f', KeyCode::Char('s')) => Some(Action::SaveQueryAs),
-            ('f', KeyCode::Char('t')) => Some(Action::OpenTableFinder),
-            ('D', KeyCode::Char('v')) => Some(Action::OpenSchemaDiagram),
-            ('b', KeyCode::Char('d')) => Some(Action::RequestCloseQueryTab),
-            ('b', KeyCode::Char('n')) => Some(Action::NextQueryTab),
-            ('b', KeyCode::Char('p')) => Some(Action::PreviousQueryTab),
             ('d', KeyCode::Char('d')) => Some(Action::DeleteCurrentLine),
             ('g', KeyCode::Char('g')) => Some(Action::GoToFirstLine),
             ('g', KeyCode::Char('t')) => Some(Action::NextQueryTab),
@@ -302,9 +302,161 @@ pub fn map_key_event(
     }
 }
 
+fn map_leader_key(key: KeyEvent, sequence: &mut Option<char>) -> Option<Action> {
+    let pending = sequence.take()?;
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return None;
+    }
+    match (pending, key.code) {
+        (' ', KeyCode::Char('f')) => {
+            *sequence = Some('f');
+            None
+        }
+        (' ', KeyCode::Char('b')) => {
+            *sequence = Some('b');
+            None
+        }
+        (' ', KeyCode::Char('d')) => {
+            *sequence = Some('D');
+            None
+        }
+        (' ', KeyCode::Char('r')) => Some(Action::RunQuery),
+        (' ', KeyCode::Char('R')) => Some(Action::RunBufferTransaction),
+        (' ', KeyCode::Char('n')) => Some(Action::NewQueryTab),
+        (' ', KeyCode::Char('e')) => Some(Action::ToggleExplorer),
+        (' ', KeyCode::Char('?')) => Some(Action::ToggleHelp),
+        ('f', KeyCode::Char('f')) => Some(Action::OpenSavedQueryFinder),
+        ('f', KeyCode::Char('h')) => Some(Action::OpenHistoryFinder),
+        ('f', KeyCode::Char('s')) => Some(Action::SaveQueryAs),
+        ('f', KeyCode::Char('t')) => Some(Action::OpenTableFinder),
+        ('D', KeyCode::Char('v')) => Some(Action::OpenSchemaDiagram),
+        ('b', KeyCode::Char('d')) => Some(Action::RequestCloseQueryTab),
+        ('b', KeyCode::Char('n')) => Some(Action::NextQueryTab),
+        ('b', KeyCode::Char('p')) => Some(Action::PreviousQueryTab),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_leader_commands_work_from_every_panel() {
+        for focus in [Focus::Explorer, Focus::Editor, Focus::Results] {
+            for (keys, expected) in [
+                (" r", Action::RunQuery),
+                (" R", Action::RunBufferTransaction),
+                (" e", Action::ToggleExplorer),
+                (" ft", Action::OpenTableFinder),
+                (" ff", Action::OpenSavedQueryFinder),
+                (" fh", Action::OpenHistoryFinder),
+                (" fs", Action::SaveQueryAs),
+                (" dv", Action::OpenSchemaDiagram),
+                (" bn", Action::NextQueryTab),
+                (" bp", Action::PreviousQueryTab),
+                (" bd", Action::RequestCloseQueryTab),
+                (" n", Action::NewQueryTab),
+                (" ?", Action::ToggleHelp),
+            ] {
+                let mut sequence = None;
+                let mut result = None;
+                for character in keys.chars() {
+                    result = map_key_event(
+                        KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                        &mut sequence,
+                        Mode::Normal,
+                        focus,
+                        false,
+                        false,
+                    );
+                }
+                assert_eq!(result, Some(expected), "{focus:?} {keys}");
+                assert_eq!(sequence, None);
+            }
+        }
+    }
+
+    #[test]
+    fn focus_shortcuts_work_in_every_mode_and_panel() {
+        for focus in [Focus::Explorer, Focus::Editor, Focus::Results] {
+            for mode in [Mode::Normal, Mode::Insert, Mode::Visual] {
+                for (key, expected) in [
+                    ('h', Action::FocusLeft),
+                    ('j', Action::FocusDown),
+                    ('k', Action::FocusUp),
+                    ('l', Action::FocusRight),
+                ] {
+                    assert_eq!(
+                        map_key_event(
+                            KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL),
+                            &mut None,
+                            mode,
+                            focus,
+                            false,
+                            false
+                        ),
+                        Some(expected)
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+                &mut None,
+                Mode::Insert,
+                Focus::Results,
+                false,
+                false
+            ),
+            Some(Action::FocusNext)
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
+                &mut None,
+                Mode::Insert,
+                Focus::Editor,
+                false,
+                false
+            ),
+            Some(Action::FocusPrevious)
+        );
+    }
+
+    #[test]
+    fn overlays_block_execution_and_escape_cancels_leaders() {
+        for (help, overlay) in [(true, false), (false, true)] {
+            assert_ne!(
+                map_key_event(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+                    &mut None,
+                    Mode::Normal,
+                    Focus::Results,
+                    help,
+                    overlay
+                ),
+                Some(Action::RunQuery)
+            );
+        }
+        let mut sequence = Some('f');
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &mut sequence,
+                Mode::Normal,
+                Focus::Results,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(sequence, None);
+    }
 
     #[test]
     fn leader_r_runs_query_in_normal_mode() {
@@ -473,6 +625,28 @@ mod tests {
             ),
             Some(Action::DeleteCurrentLine)
         );
+    }
+
+    #[test]
+    fn inspector_shortcuts_work_with_results_focused() {
+        for (key, modifiers, expected) in [
+            ('p', KeyModifiers::NONE, Action::PreviewInspectedTable),
+            ('[', KeyModifiers::NONE, Action::PreviousInspectorSection),
+            (']', KeyModifiers::NONE, Action::NextInspectorSection),
+            ('p', KeyModifiers::CONTROL, Action::MoveUp),
+        ] {
+            assert_eq!(
+                map_key_event(
+                    KeyEvent::new(KeyCode::Char(key), modifiers),
+                    &mut None,
+                    Mode::Normal,
+                    Focus::Results,
+                    false,
+                    false,
+                ),
+                Some(expected),
+            );
+        }
     }
 
     #[test]

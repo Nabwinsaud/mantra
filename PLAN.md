@@ -80,7 +80,8 @@ turning a table view into an unreviewable mutation tool.
 - [x] Refuse ambiguous generated mutations when no safe key exists
 - [x] Show generated mutation SQL before execution
 - [ ] Run edits inside an explicit transaction with commit and rollback controls
-- [ ] Show affected-row counts and detect unexpected multi-row changes
+- [x] Show server-reported affected-row counts, including writes with RETURNING
+- [ ] Detect unexpected multi-row changes
 - [ ] Handle permission errors, constraint errors, conflicts, and stale rows clearly
 - [ ] Support undo/rollback for the current edit session before commit
 
@@ -101,6 +102,9 @@ turning a table view into an unreviewable mutation tool.
 - [ ] Make tmux pane-navigation conflicts discoverable in the help screen
 - [ ] Improve completion ranking, alias scope, function signatures, and JOIN suggestions
 - [x] Scope column completion to relations in the current statement and support `Ctrl-Space`
+- [x] Restrict relation-position completion to tables and suppress suggestions inside comments/literals
+- [x] Route leader commands and focus shortcuts consistently across panels
+- [x] Verify write counts and RETURNING rows against disposable PostgreSQL in CI
 - [ ] Add formatting and diagnostics as opt-in editor commands
 - [x] Add per-buffer undo/redo history (`u` / `Ctrl-r`)
 - [x] Add character-wise VISUAL selection with yank and delete

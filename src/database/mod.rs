@@ -3,7 +3,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::{TryStreamExt, pin_mut};
 use serde::Serialize;
+use sqlparser::{
+    ast::{SetExpr, Statement},
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+};
 use tokio::sync::mpsc;
 use tokio_postgres::{
     Client, Column, NoTls, Row,
@@ -16,6 +22,7 @@ pub struct QueryResult {
     pub rows: Vec<Vec<String>>,
     pub elapsed: Duration,
     pub sources: Vec<Option<ResultColumnSource>>,
+    pub command_status: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -211,30 +218,8 @@ impl DatabaseService {
                                 .await;
                             continue;
                         };
-                        let started = Instant::now();
-                        let statement = match active_client.prepare(&sql).await {
-                            Ok(statement) => statement,
-                            Err(error) => {
-                                let _ = events_tx
-                                    .send(DatabaseEvent::QueryFailed(safe_error(&error)))
-                                    .await;
-                                continue;
-                            }
-                        };
-                        let columns = statement
-                            .columns()
-                            .iter()
-                            .map(|column| column.name().to_owned())
-                            .collect();
-                        let sources = load_result_sources(active_client, statement.columns()).await;
-                        match active_client.query(&statement, &[]).await {
-                            Ok(rows) => {
-                                let result = QueryResult::from_rows(
-                                    columns,
-                                    sources,
-                                    rows,
-                                    started.elapsed(),
-                                );
+                        match execute_query(active_client, &sql).await {
+                            Ok(result) => {
                                 let _ = events_tx.send(DatabaseEvent::QueryFinished(result)).await;
                             }
                             Err(error) => {
@@ -399,6 +384,7 @@ impl QueryResult {
         sources: Vec<Option<ResultColumnSource>>,
         rows: Vec<Row>,
         elapsed: Duration,
+        command_status: Option<String>,
     ) -> Self {
         let rows = rows
             .iter()
@@ -413,7 +399,79 @@ impl QueryResult {
             rows,
             elapsed,
             sources,
+            command_status,
         }
+    }
+}
+
+async fn execute_query(client: &Client, sql: &str) -> Result<QueryResult, tokio_postgres::Error> {
+    let started = Instant::now();
+    let statement = client.prepare(sql).await?;
+    let columns = statement
+        .columns()
+        .iter()
+        .map(|column| column.name().to_owned())
+        .collect();
+    let sources = load_result_sources(client, statement.columns()).await;
+    // Drain one execution, retaining both RETURNING rows and PostgreSQL's
+    // command-completion count. Never execute a write again to obtain its count.
+    let stream = client
+        .query_raw(&statement, std::iter::empty::<&str>())
+        .await?;
+    pin_mut!(stream);
+    let mut rows = Vec::new();
+    while let Some(row) = stream.try_next().await? {
+        rows.push(row);
+    }
+    let command_status =
+        command_status(sql, stream.rows_affected(), statement.columns().is_empty());
+    Ok(QueryResult::from_rows(
+        columns,
+        sources,
+        rows,
+        started.elapsed(),
+        command_status,
+    ))
+}
+
+fn mutation_verb(statement: &Statement) -> Option<&'static str> {
+    match statement {
+        Statement::Insert(_) => Some("inserted"),
+        Statement::Update(_) => Some("updated"),
+        Statement::Delete(_) => Some("deleted"),
+        Statement::Merge(_) => Some("affected"),
+        Statement::Query(query) => match query.body.as_ref() {
+            SetExpr::Insert(statement)
+            | SetExpr::Update(statement)
+            | SetExpr::Delete(statement)
+            | SetExpr::Merge(statement) => mutation_verb(statement),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn command_status(sql: &str, affected: Option<u64>, no_columns: bool) -> Option<String> {
+    let parsed = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok();
+    let verb = parsed
+        .as_ref()
+        .and_then(|statements| statements.first())
+        .and_then(mutation_verb);
+    if let (Some(verb), Some(count)) = (verb, affected) {
+        Some(format!(
+            "{count} {} {verb}",
+            if count == 1 { "row" } else { "rows" }
+        ))
+    } else if no_columns {
+        Some(match affected.filter(|count| *count > 0) {
+            Some(count) => format!(
+                "{count} {} affected",
+                if count == 1 { "row" } else { "rows" }
+            ),
+            None => "Statement completed".into(),
+        })
+    } else {
+        None
     }
 }
 
@@ -1086,7 +1144,76 @@ async fn inspect_table(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_numeric;
+    use super::{NoTls, decode_numeric, execute_query};
+
+    #[tokio::test]
+    #[ignore = "requires MANTRA_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn postgres_command_counts_and_returning_are_preserved() {
+        let url = std::env::var("MANTRA_TEST_DATABASE_URL").expect("test database URL");
+        let (client, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(async move {
+            connection.await.unwrap();
+        });
+        let result = execute_query(&client,
+            "CREATE TEMP TABLE mantra_feedback (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, value int NOT NULL)")
+            .await.unwrap();
+        assert_eq!(
+            result.command_status.as_deref(),
+            Some("Statement completed")
+        );
+        for (sql, status, returned) in [
+            (
+                "INSERT INTO mantra_feedback (value) VALUES (10), (20), (30)",
+                "3 rows inserted",
+                0,
+            ),
+            (
+                "UPDATE mantra_feedback SET value = value + 1 WHERE id = 1 RETURNING id, value",
+                "1 row updated",
+                1,
+            ),
+            (
+                "UPDATE mantra_feedback SET value = 0 WHERE id = 99",
+                "0 rows updated",
+                0,
+            ),
+            (
+                "WITH target AS (SELECT 2 AS id) UPDATE mantra_feedback SET value = 25 FROM target WHERE mantra_feedback.id = target.id",
+                "1 row updated",
+                0,
+            ),
+            (
+                "DELETE FROM mantra_feedback WHERE id = 3 RETURNING id",
+                "1 row deleted",
+                1,
+            ),
+            (
+                "DELETE FROM mantra_feedback WHERE id = 99",
+                "0 rows deleted",
+                0,
+            ),
+        ] {
+            let result = execute_query(&client, sql).await.unwrap();
+            assert_eq!(result.command_status.as_deref(), Some(status), "{sql}");
+            assert_eq!(result.rows.len(), returned, "{sql}");
+        }
+        let selected = execute_query(&client, "SELECT value FROM mantra_feedback ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(selected.rows, vec![vec!["11"], vec!["25"]]);
+        assert!(selected.command_status.is_none());
+        let empty = execute_query(&client, "SELECT * FROM mantra_feedback WHERE false")
+            .await
+            .unwrap();
+        assert!(empty.rows.is_empty());
+        assert!(!empty.columns.is_empty());
+        assert!(empty.command_status.is_none());
+        assert!(
+            execute_query(&client, "INSERT INTO mantra_feedback (value) VALUES (NULL)")
+                .await
+                .is_err()
+        );
+    }
 
     fn numeric(weight: i16, sign: u16, scale: u16, digits: &[u16]) -> Vec<u8> {
         let mut raw = Vec::with_capacity(8 + digits.len() * 2);

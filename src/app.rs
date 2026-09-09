@@ -305,6 +305,7 @@ impl App {
     }
 
     pub async fn update(&mut self, action: Action) {
+        let previous_focus = self.focus;
         match action {
             Action::Noop => {}
             Action::Quit => self.should_quit = true,
@@ -508,22 +509,24 @@ impl App {
                 }
             }
             Action::PreviewInspectedTable => {
-                if let Some(details) = &self.inspector {
+                if self.inspector_loading {
+                    self.status_message =
+                        Some("Table metadata is still loading; press p when ready".into());
+                } else if self.inspector.is_some() && self.query_running {
+                    self.status_message =
+                        Some("A query is already running; wait before previewing".into());
+                } else if self.inspector.is_some() && self.connection != ConnectionState::Connected
+                {
+                    self.status_message =
+                        Some("Connect to PostgreSQL before previewing a table".into());
+                } else if let Some(details) = &self.inspector {
                     let schema = details.schema.replace('"', "\"\"");
                     let table = details.name.replace('"', "\"\"");
                     let query = format!("SELECT *\nFROM \"{schema}\".\"{table}\"\nLIMIT 100;");
                     self.open_scratch_tab(query);
                     self.inspector = None;
-                    self.result = None;
-                    self.error = None;
-                    self.query_running = true;
-                    self.focus = Focus::Results;
-                    if self.database.execute(self.query.clone()).await.is_err() {
-                        self.query_running = false;
-                        self.error = Some("database worker is unavailable".into());
-                    } else {
-                        self.running_statement = Some(self.query.clone());
-                    }
+                    self.status_message = None;
+                    self.execute_statement(self.query.clone()).await;
                 }
             }
             Action::SaveQuery => self.save_query(),
@@ -805,9 +808,14 @@ impl App {
                 }
             }
         }
-        if self.mode == Mode::Visual && self.focus != Focus::Editor {
+        if self.focus != previous_focus {
+            self.key_sequence = None;
+        }
+        if self.mode != Mode::Normal && self.focus != Focus::Editor {
             self.mode = Mode::Normal;
             self.visual_anchor = None;
+            self.completion_forced = false;
+            self.key_sequence = None;
         }
     }
 
@@ -876,6 +884,7 @@ impl App {
                 self.catalog = catalog;
                 self.result = Some(QueryResult {
                     columns: vec!["transaction".into()],
+                    command_status: Some("Transaction committed atomically".into()),
                     rows: vec![vec!["committed atomically".into()]],
                     elapsed,
                     sources: vec![None],
@@ -1643,6 +1652,9 @@ impl App {
     }
 
     async fn execute_statement(&mut self, statement: String) {
+        self.inspector = None;
+        self.inspector_loading = false;
+        self.status_message = None;
         self.error = None;
         self.result = None;
         self.result_row = 0;
@@ -1658,6 +1670,9 @@ impl App {
     }
 
     async fn execute_transaction(&mut self, script: String) {
+        self.inspector = None;
+        self.inspector_loading = false;
+        self.status_message = None;
         self.error = None;
         self.result = None;
         self.result_row = 0;
@@ -1700,6 +1715,9 @@ impl App {
     fn selected_result_target(
         &self,
     ) -> Result<(&crate::database::ResultColumnSource, &[String]), String> {
+        if self.inspector.is_some() || self.inspector_loading {
+            return Err("Press p to preview table rows before editing or deleting".into());
+        }
         let result = self
             .result
             .as_ref()
@@ -2139,6 +2157,7 @@ mod tests {
         };
         QueryResult {
             columns: vec!["id".into(), "content".into()],
+            command_status: None,
             rows: vec![vec!["4".into(), "O'Reilly".into()]],
             elapsed: Duration::from_millis(1),
             sources: vec![None, Some(source)],
@@ -2199,6 +2218,143 @@ mod tests {
             "UPDATE \"public\".\"messages\"\nSET \"content\" = 'O''Reilly'\nWHERE \"id\" = '4';"
         );
         assert_eq!(app.query_tabs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn clicking_table_then_pressing_p_previews_rows_and_preserves_editor() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = app();
+        app.connection = ConnectionState::Connected;
+        app.query = "SELECT 1;".into();
+        app.cursor = app.query.len();
+        app.catalog.schemas = vec![crate::database::SchemaCatalog {
+            name: "public".into(),
+            tables: vec!["employees".into()],
+            ..Default::default()
+        }];
+        app.explorer_open.extend([
+            "database".into(),
+            "schema:public".into(),
+            "schema:public:Tables".into(),
+        ]);
+        let index = app
+            .explorer_entries()
+            .iter()
+            .position(|entry| entry.id == "schema:public:Tables:employees")
+            .expect("employee table in explorer");
+        app.update(Action::ClickExplorerNode(index)).await;
+        assert_eq!(app.focus, Focus::Results);
+        assert!(app.inspector_loading);
+        app.handle_database_event(DatabaseEvent::TableInspected(TableDetails {
+            schema: "public".into(),
+            name: "employees".into(),
+            ..Default::default()
+        }));
+
+        let action = crate::event::map_key_event(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            &mut app.key_sequence,
+            app.mode,
+            app.focus,
+            false,
+            false,
+        )
+        .expect("preview key is mapped in the inspector");
+        app.update(action).await;
+
+        assert_eq!(
+            app.query,
+            "SELECT *\nFROM \"public\".\"employees\"\nLIMIT 100;"
+        );
+        assert_eq!(app.query_tabs[0].query, "SELECT 1;");
+        assert!(app.inspector.is_none());
+        assert!(app.query_running);
+        assert_eq!(app.running_statement.as_deref(), Some(app.query.as_str()));
+        assert_eq!(app.focus, Focus::Results);
+
+        app.handle_database_event(DatabaseEvent::QueryFinished(QueryResult {
+            columns: vec!["id".into(), "name".into()],
+            command_status: None,
+            rows: vec![vec!["1".into(), "John".into()]],
+            elapsed: Duration::from_millis(1),
+            sources: vec![None, None],
+        }));
+        assert!(!app.query_running);
+        assert!(app.inspector.is_none());
+        assert_eq!(app.result.as_ref().unwrap().rows[0][1], "John");
+        assert_eq!((app.result_row, app.result_column), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn focus_changes_cancel_pending_keys_and_inspector_blocks_stale_row_edits() {
+        let mut app = app();
+        app.focus = Focus::Editor;
+        app.mode = Mode::Normal;
+        app.key_sequence = Some('d');
+        app.update(Action::FocusDown).await;
+        assert_eq!(app.key_sequence, None);
+
+        app.result = Some(editable_result());
+        app.result_column = 1;
+        app.inspector = Some(TableDetails {
+            name: "employees".into(),
+            ..Default::default()
+        });
+        app.update(Action::EditResultCell).await;
+        assert_eq!(app.query_tabs.len(), 1);
+        assert!(app.status_message.as_deref().unwrap().contains("preview"));
+        app.update(Action::RequestDeleteResultRow).await;
+        assert!(app.confirmation_dialog.is_none());
+    }
+
+    #[tokio::test]
+    async fn leaving_editor_insert_mode_clears_completion_and_pending_keys() {
+        let mut app = app();
+        for action in [Action::FocusDown, Action::FocusLeft, Action::FocusNext] {
+            app.focus = Focus::Editor;
+            app.mode = Mode::Insert;
+            app.completion_forced = true;
+            app.key_sequence = Some('d');
+            app.update(action).await;
+            assert_ne!(app.focus, Focus::Editor);
+            assert_eq!(app.mode, Mode::Normal);
+            assert!(!app.completion_forced);
+            assert_eq!(app.key_sequence, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_preserves_inspector_while_busy_or_disconnected() {
+        let mut app = app();
+        app.inspector = Some(TableDetails {
+            schema: "public".into(),
+            name: "employees".into(),
+            ..Default::default()
+        });
+        let original_query = app.query.clone();
+        app.update(Action::PreviewInspectedTable).await;
+        assert!(app.inspector.is_some());
+        assert!(!app.query_running);
+        assert!(app.status_message.as_deref().unwrap().contains("Connect"));
+
+        app.connection = ConnectionState::Connected;
+        app.query_running = true;
+        app.running_statement = Some("SELECT pg_sleep(1);".into());
+        app.update(Action::PreviewInspectedTable).await;
+        assert!(app.inspector.is_some());
+        assert_eq!(app.query, original_query);
+        assert_eq!(app.query_tabs.len(), 1);
+        assert_eq!(
+            app.running_statement.as_deref(),
+            Some("SELECT pg_sleep(1);")
+        );
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("already running")
+        );
     }
 
     #[tokio::test]
@@ -2470,6 +2626,7 @@ mod tests {
 
         app.handle_database_event(DatabaseEvent::QueryFinished(QueryResult {
             columns: vec!["now".into()],
+            command_status: None,
             rows: vec![vec!["2026-08-16".into()]],
             elapsed: Duration::from_millis(12),
             sources: vec![None],

@@ -5,7 +5,7 @@ use nucleo_matcher::{
 use sqlparser::{
     dialect::PostgreSqlDialect,
     keywords::Keyword,
-    tokenizer::{Token, Tokenizer},
+    tokenizer::{Token, Tokenizer, Whitespace},
 };
 
 const KEYWORDS: &[&str] = &[
@@ -70,6 +70,16 @@ pub fn candidates(
     relation_items: &[String],
     forced: bool,
 ) -> Vec<String> {
+    let before_cursor = &source[..cursor];
+    // A partially typed literal/comment is not a place for SQL completions.
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, before_cursor).tokenize() else {
+        return Vec::new();
+    };
+    if matches!(tokens.last(), Some(Token::Whitespace(Whitespace::SingleLineComment { comment, .. }))
+        if !comment.ends_with('\n'))
+    {
+        return Vec::new();
+    }
     let needle = prefix(source, cursor);
     if !forced && needle.chars().count() < 2 {
         return Vec::new();
@@ -79,22 +89,23 @@ pub fn candidates(
     // editing a SELECT list: its FROM clause normally appears later in the SQL.
     let statement = crate::sql::statement::current(source, cursor);
     let relations = referenced_relations(statement);
-    if let Some(qualified_items) = candidates_for_qualifier(needle, schema_items, &relations) {
-        return qualified_items;
-    }
-
     let before_prefix = &source[..cursor - needle.len()];
-    let expects_relation = before_prefix
-        .split_whitespace()
-        .next_back()
-        .is_some_and(|word| {
-            matches!(
-                word.to_ascii_uppercase().as_str(),
-                "FROM" | "JOIN" | "UPDATE" | "INTO" | "TABLE"
-            )
-        });
+    let expects_relation = expects_relation(before_prefix);
+    if !expects_relation && needle.contains('.') {
+        return candidates_for_qualifier(needle, schema_items, &relations).unwrap_or_default();
+    }
     let sources = if expects_relation {
-        relation_items.to_vec()
+        match needle.rsplit_once('.') {
+            Some((schema, _)) => relation_items
+                .iter()
+                .filter(|item| {
+                    item.rsplit_once('.')
+                        .is_some_and(|(qualifier, _)| qualifier.eq_ignore_ascii_case(schema))
+                })
+                .cloned()
+                .collect(),
+            None => relation_items.to_vec(),
+        }
     } else if relations.is_empty() {
         // A global list of every database column is misleading. Until a relation is present in
         // the statement, offer syntax only.
@@ -119,6 +130,64 @@ pub fn candidates(
     .take(8)
     .map(|(candidate, _)| candidate)
     .collect()
+}
+
+fn expects_relation(source: &str) -> bool {
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, source).tokenize() else {
+        return false;
+    };
+    // Track the clause at each nesting level so commas in SELECT lists or ON
+    // expressions do not behave like commas in FROM lists. Ignore SQL comments.
+    let mut clauses = vec![false];
+    let mut expected = false;
+    for token in tokens {
+        match token {
+            Token::Whitespace(_) => continue,
+            Token::SemiColon => {
+                clauses = vec![false];
+                expected = false;
+            }
+            Token::LParen => {
+                clauses.push(false);
+                expected = false;
+            }
+            Token::RParen => {
+                if clauses.len() > 1 {
+                    clauses.pop();
+                }
+                expected = false;
+            }
+            Token::Comma => expected = *clauses.last().unwrap(),
+            Token::Word(word) if word.quote_style.is_none() => {
+                let keyword = word.value.to_ascii_uppercase();
+                expected = matches!(
+                    keyword.as_str(),
+                    "FROM" | "JOIN" | "UPDATE" | "INTO" | "TABLE"
+                );
+                if expected {
+                    *clauses.last_mut().unwrap() = true;
+                } else if matches!(
+                    keyword.as_str(),
+                    "SELECT"
+                        | "WHERE"
+                        | "ON"
+                        | "USING"
+                        | "SET"
+                        | "VALUES"
+                        | "RETURNING"
+                        | "GROUP"
+                        | "ORDER"
+                        | "HAVING"
+                        | "LIMIT"
+                        | "OFFSET"
+                ) {
+                    *clauses.last_mut().unwrap() = false;
+                }
+            }
+            _ => expected = false,
+        }
+    }
+    expected
 }
 
 fn candidates_for_qualifier(
@@ -313,6 +382,71 @@ fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_relation_positions_never_offer_columns() {
+        let columns = vec![
+            "users.name".into(),
+            "users.email".into(),
+            "public.users.id".into(),
+        ];
+        let tables = vec![
+            "users".into(),
+            "public.users".into(),
+            "public.orders".into(),
+            "private.users".into(),
+        ];
+        for sql in [
+            "SELECT * FROM users.",
+            "SELECT * FROM orders JOIN users.",
+            "UPDATE users.",
+            "INSERT INTO users.",
+            "DELETE FROM users.",
+            "SELECT * FROM /* choose */ users.",
+            "SELECT * FROM orders, users.",
+        ] {
+            assert!(
+                candidates(sql, sql.len(), &columns, &tables, true).is_empty(),
+                "{sql}"
+            );
+        }
+        for sql in ["SELECT * FROM public.", "SELECT * FROM -- table\npublic."] {
+            let items = candidates(sql, sql.len(), &columns, &tables, true);
+            assert_eq!(items.len(), 2);
+            assert!(items.contains(&"public.users".into()));
+            assert!(items.contains(&"public.orders".into()));
+        }
+        let sql = "SELECT users. FROM public.users";
+        assert!(
+            candidates(sql, "SELECT users.".len(), &columns, &tables, true)
+                .iter()
+                .any(|item| item == "users.id")
+        );
+    }
+
+    #[test]
+    fn completion_ignores_comments_and_literals_and_resumes_after_newline() {
+        let columns = vec!["users.id".into(), "users.email".into()];
+        let tables = vec!["users".into()];
+        for sql in [
+            "SELECT * FROM users -- users.",
+            "SELECT * FROM users /* users.",
+            "SELECT * FROM users WHERE email = 'users.",
+            "SELECT $$users.",
+        ] {
+            assert!(
+                candidates(sql, sql.len(), &columns, &tables, true).is_empty(),
+                "{sql}"
+            );
+        }
+        let sql = "SELECT 1; -- comment\nSELECT * FROM users u WHERE u.";
+        assert_eq!(
+            candidates(sql, sql.len(), &columns, &tables, true),
+            vec!["u.email", "u.id"]
+        );
+        let sql = "SELECT * FROM users WHERE missing.";
+        assert!(candidates(sql, sql.len(), &columns, &tables, true).is_empty());
+    }
 
     #[test]
     fn ranks_fuzzy_sql_keywords() {

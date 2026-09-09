@@ -21,7 +21,8 @@ trying to make PostgreSQL work from a terminal feel deliberate and dependable.
 
 ## Installation
 
-Mantra is in active pre-release development. Install the latest release with Homebrew:
+Mantra is in active early development. See [the changelog](CHANGELOG.md) for release notes.
+Install the latest release with Homebrew:
 
 ```sh
 brew install Nabwinsaud/tap/mantra
@@ -91,7 +92,7 @@ The connection URL is used only in memory and is never displayed or logged.
 
 - `i`: enter insert mode
 - `Esc`: return to normal mode
-- `<leader>r` (Space, then `r`): execute the SQL buffer
+- `<leader>r` (Space, then `r`): execute the statement under the cursor
 - `Space`: open a LazyVim-style which-key panel for available leader commands
 - `?` or `F1`: open the in-app cheat sheet
 - `Tab` / `Shift-Tab`: cycle Explorer, SQL, and Results
@@ -166,6 +167,19 @@ completion explicitly. SQL aliases are scoped to their source table, so
 `FROM user_roles ur ... ur.` completes as `ur."userId"`. Mixed-case PostgreSQL identifiers are
 quoted automatically to prevent case folding.
 
+In table-name positions (`FROM`, `JOIN`, `UPDATE`, `INTO`), completion suggests relations only:
+`FROM public.` offers tables in `public`, while `SELECT u. FROM users u` offers columns of `users`.
+Suggestions are suppressed inside comments and string literals.
+
+Leader commands work from every panel in NORMAL mode. `Ctrl-h/j/k/l` switches focus from any
+panel, including the INSERT editor. Leaving the editor returns to NORMAL mode; `Tab` accepts
+completion only in the INSERT editor, and otherwise switches panels. `Shift-Tab` switches panels
+backward. Help and dialogs capture keys so query execution shortcuts do not run SQL behind them.
+
+Writes show PostgreSQL's affected-row count, such as `1 row updated`, `3 rows inserted`, or
+`0 rows deleted`. `RETURNING` keeps its result grid with the count in the status line. Statements
+without a result set show a completion message; an empty SELECT shows `Query returned 0 rows`.
+
 The editor includes a line-number gutter, current-line highlighting, cursor-following vertical
 scrolling, mode-colored statusline, and contextual which-key panels for leader and multi-key
 commands.
@@ -225,5 +239,3 @@ detailed table inspector.
 The viewer binds to a random localhost port and uses an unguessable URL for the current Mantra
 process. Database credentials are never placed in the URL or sent to an external service. The
 frontend is embedded in the Mantra binary, so packaged installations do not require Node.js.
-- Arrow keys: move the editor cursor
-- Backspace/Enter: edit while in insert mode

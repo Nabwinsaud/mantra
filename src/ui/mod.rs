@@ -343,6 +343,9 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let position = app.result.as_ref().map_or_else(String::new, |result| {
+        if result.columns.is_empty() {
+            return String::new();
+        }
         format!(
             "  row {}/{}  col {}/{}",
             app.result_row.saturating_add(1).min(result.rows.len()),
@@ -364,6 +367,22 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.query_running {
         frame.render_widget(Paragraph::new("Running…").block(block), area);
     } else if let Some(result) = &app.result {
+        if result.columns.is_empty() || result.rows.is_empty() {
+            let message = result
+                .command_status
+                .as_deref()
+                .unwrap_or("Query returned 0 rows");
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{message}\nCompleted in {}ms",
+                    result.elapsed.as_millis()
+                ))
+                .style(Style::default().fg(Color::Green))
+                .block(block.padding(Padding::uniform(1))),
+                area,
+            );
+            return;
+        }
         let start_column = app.result_column.saturating_sub(1);
         let available = area.width.saturating_sub(7) as usize;
         let mut used = 0;
@@ -716,8 +735,11 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         .as_ref()
         .map(|result| {
             format!(
-                " │ {} rows │ {}ms",
-                result.rows.len(),
+                " │ {} │ {}ms",
+                result
+                    .command_status
+                    .clone()
+                    .unwrap_or_else(|| format!("{} rows", result.rows.len())),
                 app.elapsed().unwrap_or_default().as_millis()
             )
         })
@@ -1338,5 +1360,111 @@ mod tests {
 
         assert_eq!(tabs.y, 1);
         assert_eq!(sql.y, tabs.bottom() + 1);
+    }
+
+    #[tokio::test]
+    async fn results_show_command_counts_and_keep_returning_rows() {
+        use crate::database::{DatabaseService, QueryResult};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (database, _events) = DatabaseService::spawn();
+        let mut app = App::new(database);
+        app.focus = Focus::Results;
+        app.result = Some(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            sources: Vec::new(),
+            elapsed: std::time::Duration::from_millis(12),
+            command_status: Some("1 row updated".into()),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+        terminal
+            .draw(|frame| draw_results(frame, frame.area(), &app))
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("1 row updated"));
+        assert!(rendered.contains("Completed in 12ms"));
+
+        let result = app.result.as_mut().unwrap();
+        result.columns = vec!["name".into()];
+        result.rows = vec![vec!["Alice updated".into()]];
+        result.sources = vec![None];
+        terminal
+            .draw(|frame| {
+                draw_results(frame, Rect::new(0, 0, 120, 10), &app);
+                draw_status(frame, Rect::new(0, 11, 120, 1), &app);
+            })
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Alice updated"));
+        assert!(rendered.contains("1 row updated"));
+    }
+
+    #[tokio::test]
+    async fn typing_and_backspace_after_comments_keep_text_and_cursor_aligned() {
+        use crate::{action::Action, database::DatabaseService};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (database, _events) = DatabaseService::spawn();
+        let mut app = App::new(database);
+        app.query =
+            "UPDATE users\nSET name = 'Alice'\nWHERE id = 1;\n\n\n-- update users\n\n\n".into();
+        app.cursor = app.query.len();
+        app.mode = Mode::Insert;
+        app.focus = Focus::Editor;
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let mut expected = app.query.clone();
+
+        let actions = "select λ"
+            .chars()
+            .map(Action::Insert)
+            // Delete the typed text, the blank lines and the comment's newline.
+            .chain(std::iter::repeat_n(Action::Backspace, 11))
+            .chain([Action::Insert('\n'), Action::Insert('S')]);
+        for action in actions {
+            match action {
+                Action::Insert(character) => expected.push(character),
+                Action::Backspace => {
+                    expected.pop();
+                }
+                _ => unreachable!(),
+            }
+            app.update(action).await;
+            assert_eq!(app.query, expected);
+            assert_eq!(app.cursor, expected.len());
+            terminal
+                .draw(|frame| draw_editor(frame, frame.area(), &app))
+                .unwrap();
+
+            let (_, area) = editor_areas(Rect::new(0, 0, 100, 20));
+            let source_lines: Vec<_> = expected.split('\n').collect();
+            let gutter = source_lines.len().to_string().len().max(2) as u16 + 3;
+            for (row, text) in source_lines.iter().enumerate() {
+                let displayed: String = (0..text.chars().count())
+                    .map(|column| {
+                        terminal.backend().buffer()
+                            [(area.x + gutter + column as u16, area.y + row as u16)]
+                            .symbol()
+                    })
+                    .collect();
+                assert_eq!(displayed, *text, "rendered row {}", row + 1);
+            }
+            terminal.backend_mut().assert_cursor_position((
+                area.x + gutter + source_lines.last().unwrap().chars().count() as u16,
+                area.y + source_lines.len() as u16 - 1,
+            ));
+        }
     }
 }
