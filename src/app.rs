@@ -11,6 +11,7 @@ use crate::{
         CancelHandle, DatabaseCatalog, DatabaseEvent, DatabaseService, QueryResult, ServerInfo,
         TableDetails,
     },
+    results::{self, ExportFormat, ExportTarget, SortDirection},
     sql::completion,
     storage::{HistoryEntry, SavedConnection, SavedQuery, Storage},
 };
@@ -129,6 +130,14 @@ pub struct PaletteCommand {
     pub label: &'static str,
     pub keys: &'static str,
     pub action: Action,
+}
+
+/// The full value of one result cell, opened with Enter.
+pub struct CellViewer {
+    pub title: String,
+    pub value: String,
+    pub raw: String,
+    pub scroll: u16,
 }
 
 /// A masked prompt for a password the server asked for. Never stored.
@@ -280,6 +289,12 @@ pub struct App {
     quit_armed: bool,
     pub keymap: Keymap,
     pub password_prompt: Option<PasswordPrompt>,
+    pub result_sort: Option<(usize, SortDirection)>,
+    pub result_filter: String,
+    pub result_filter_editing: bool,
+    pub result_total_rows: usize,
+    pub cell_viewer: Option<CellViewer>,
+    result_all_rows: Vec<Vec<String>>,
     last_password: Option<String>,
     completion_hidden: Option<(usize, usize)>,
     schema_viewer: Option<crate::schema_viewer::SchemaViewer>,
@@ -360,6 +375,12 @@ impl App {
             quit_armed: false,
             keymap: Keymap::Vim,
             password_prompt: None,
+            result_sort: None,
+            result_filter: String::new(),
+            result_filter_editing: false,
+            result_total_rows: 0,
+            cell_viewer: None,
+            result_all_rows: Vec::new(),
             last_password: None,
             completion_hidden: None,
             schema_viewer: None,
@@ -506,6 +527,24 @@ impl App {
                 self.completion_hidden = Some((self.cursor, self.query.len()));
             }
             Action::OverlayDelete => self.overlay_delete(),
+            Action::SortResults => self.cycle_result_sort(),
+            Action::StartResultFilter => {
+                if self
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| !result.columns.is_empty())
+                {
+                    self.result_filter_editing = true;
+                }
+            }
+            Action::ViewResultCell => self.open_cell_viewer(),
+            Action::OpenExportMenu => {
+                self.open_finder(FinderKind::Commands);
+                if let Some(finder) = &mut self.finder {
+                    finder.input = "results".into();
+                }
+            }
+            Action::ExportResults(format, target) => self.export_results(format, target),
             Action::EnterInsertMode => {
                 self.mode = Mode::Insert;
                 self.visual_anchor = None;
@@ -691,6 +730,12 @@ impl App {
             Action::NextInspectorSection => {
                 self.inspector_section = self.inspector_section.next();
             }
+            Action::CloseInspector
+                if self.focus == Focus::Results && !self.result_filter.is_empty() =>
+            {
+                self.result_filter.clear();
+                self.apply_result_view();
+            }
             Action::CloseInspector => {
                 if self.inspector.is_some() || self.inspector_loading {
                     self.inspector = None;
@@ -762,6 +807,12 @@ impl App {
                 } else {
                     self.overlay_accept().await;
                 }
+            }
+            Action::OverlayCancel if self.cell_viewer.is_some() => self.cell_viewer = None,
+            Action::OverlayCancel if self.result_filter_editing => {
+                self.result_filter_editing = false;
+                self.result_filter.clear();
+                self.apply_result_view();
             }
             Action::OverlayCancel => {
                 if self.password_prompt.take().is_some() {
@@ -1089,6 +1140,11 @@ impl App {
                         None,
                     );
                 }
+                self.result_all_rows = result.rows.clone();
+                self.result_total_rows = result.rows.len();
+                self.result_sort = None;
+                self.result_filter.clear();
+                self.result_filter_editing = false;
                 self.result = Some(result);
                 self.result_row = 0;
                 self.result_column = 0;
@@ -1398,6 +1454,8 @@ impl App {
 
     pub fn overlay_active(&self) -> bool {
         self.password_prompt.is_some()
+            || self.cell_viewer.is_some()
+            || self.result_filter_editing
             || self.finder.is_some()
             || self.save_dialog.is_some()
             || self.close_tab_dialog.is_some()
@@ -1570,6 +1628,24 @@ impl App {
     }
 
     fn overlay_insert(&mut self, character: char) {
+        if let Some(viewer) = &mut self.cell_viewer {
+            match character {
+                'j' => viewer.scroll = viewer.scroll.saturating_add(1),
+                'k' => viewer.scroll = viewer.scroll.saturating_sub(1),
+                'y' => {
+                    let raw = viewer.raw.clone();
+                    self.finish_yank(&raw, "cell");
+                }
+                'q' => self.cell_viewer = None,
+                _ => {}
+            }
+            return;
+        }
+        if self.result_filter_editing {
+            self.result_filter.push(character);
+            self.apply_result_view();
+            return;
+        }
         if let Some(prompt) = &mut self.password_prompt {
             prompt.input.push(character);
             return;
@@ -1589,6 +1665,11 @@ impl App {
     }
 
     fn overlay_backspace(&mut self) {
+        if self.result_filter_editing {
+            self.result_filter.pop();
+            self.apply_result_view();
+            return;
+        }
         if let Some(prompt) = &mut self.password_prompt {
             prompt.input.pop();
             return;
@@ -1602,6 +1683,14 @@ impl App {
     }
 
     fn overlay_move(&mut self, direction: i32) {
+        if let Some(viewer) = &mut self.cell_viewer {
+            viewer.scroll = if direction > 0 {
+                viewer.scroll.saturating_add(1)
+            } else {
+                viewer.scroll.saturating_sub(1)
+            };
+            return;
+        }
         let count = self.finder_matches().len();
         let Some(finder) = &mut self.finder else {
             return;
@@ -1616,6 +1705,13 @@ impl App {
     }
 
     async fn overlay_accept(&mut self) {
+        if self.cell_viewer.take().is_some() {
+            return;
+        }
+        if self.result_filter_editing {
+            self.result_filter_editing = false;
+            return;
+        }
         if let Some(prompt) = self.password_prompt.take() {
             self.connect_with_password(prompt.connection, Some(prompt.input))
                 .await;
@@ -2185,6 +2281,100 @@ impl App {
         );
     }
 
+    /// Re-derives the visible rows from the unfiltered result.
+    fn apply_result_view(&mut self) {
+        let Some(result) = &mut self.result else {
+            return;
+        };
+        result.rows = results::view(&self.result_all_rows, &self.result_filter, self.result_sort);
+        self.result_row = self.result_row.min(result.rows.len().saturating_sub(1));
+    }
+
+    fn cycle_result_sort(&mut self) {
+        if self.inspector.is_some() {
+            return;
+        }
+        let Some(result) = &self.result else {
+            return;
+        };
+        if result.columns.is_empty() {
+            return;
+        }
+        let column = self.result_column;
+        self.result_sort = match self.result_sort {
+            Some((current, SortDirection::Ascending)) if current == column => {
+                Some((column, SortDirection::Descending))
+            }
+            Some((current, SortDirection::Descending)) if current == column => None,
+            _ => Some((column, SortDirection::Ascending)),
+        };
+        let name = result.columns[column].clone();
+        self.status_message = Some(match self.result_sort {
+            Some((_, SortDirection::Ascending)) => format!("Sorted by {name} ascending"),
+            Some((_, SortDirection::Descending)) => format!("Sorted by {name} descending"),
+            None => "Original order".into(),
+        });
+        self.apply_result_view();
+        self.result_row = 0;
+    }
+
+    fn open_cell_viewer(&mut self) {
+        if self.inspector.is_some() {
+            return;
+        }
+        let Some(result) = &self.result else {
+            return;
+        };
+        let (Some(column), Some(value)) = (
+            result.columns.get(self.result_column),
+            result
+                .rows
+                .get(self.result_row)
+                .and_then(|row| row.get(self.result_column)),
+        ) else {
+            return;
+        };
+        self.cell_viewer = Some(CellViewer {
+            title: format!("{column} · row {}", self.result_row + 1),
+            value: results::readable(value),
+            raw: value.clone(),
+            scroll: 0,
+        });
+    }
+
+    fn export_results(&mut self, format: ExportFormat, target: ExportTarget) {
+        let Some(result) = &self.result else {
+            self.status_message = Some("Run a query first; there are no results to export".into());
+            return;
+        };
+        if result.columns.is_empty() {
+            self.status_message = Some("This statement returned no columns to export".into());
+            return;
+        }
+        let text = results::export(&result.columns, &result.rows, format);
+        let rows = result.rows.len();
+        let shape = format!(
+            "{rows} {} as {}",
+            if rows == 1 { "row" } else { "rows" },
+            format.label()
+        );
+        match target {
+            ExportTarget::Clipboard => self.finish_yank(&text, &shape),
+            ExportTarget::File => {
+                let name = format!(
+                    "{}-results-{}.{}",
+                    self.database_name.as_deref().unwrap_or("mantra"),
+                    chrono::Local::now().format("%Y%m%d-%H%M%S"),
+                    format.extension()
+                );
+                self.status_message = Some(match std::fs::write(&name, text) {
+                    Ok(()) => format!("Saved {shape} to ./{name}"),
+                    Err(error) => format!("Could not save {name}: {error}"),
+                });
+            }
+        }
+    }
+
     fn finish_yank(&mut self, value: &str, description: &str) {
         match copy_to_clipboard(value) {
             Ok(()) => self.status_message = Some(format!("Copied {description}")),
@@ -2363,6 +2553,39 @@ fn palette_commands(keymap: Keymap) -> Vec<PaletteCommand> {
             Action::OpenSchemaDiagram,
         ),
         command("Toggle explorer", "Space e", Action::ToggleExplorer),
+        command(
+            "Copy results as CSV",
+            "x",
+            Action::ExportResults(ExportFormat::Csv, ExportTarget::Clipboard),
+        ),
+        command(
+            "Copy results as TSV (paste into spreadsheets)",
+            "x",
+            Action::ExportResults(ExportFormat::Tsv, ExportTarget::Clipboard),
+        ),
+        command(
+            "Copy results as JSON",
+            "x",
+            Action::ExportResults(ExportFormat::Json, ExportTarget::Clipboard),
+        ),
+        command(
+            "Copy results as Markdown table",
+            "x",
+            Action::ExportResults(ExportFormat::Markdown, ExportTarget::Clipboard),
+        ),
+        command(
+            "Save results to a CSV file",
+            "x",
+            Action::ExportResults(ExportFormat::Csv, ExportTarget::File),
+        ),
+        command(
+            "Save results to a JSON file",
+            "x",
+            Action::ExportResults(ExportFormat::Json, ExportTarget::File),
+        ),
+        command("Sort results by selected column", "s", Action::SortResults),
+        command("Filter result rows", "/", Action::StartResultFilter),
+        command("View full cell value", "Enter", Action::ViewResultCell),
         command("Undo", pick("Ctrl-Z", "u"), Action::Undo),
         command("Redo", pick("Ctrl-Y", "Ctrl-R"), Action::Redo),
         command(
@@ -3365,5 +3588,74 @@ mod tests {
         app.update(Action::OverlayAccept).await;
         assert!(app.finder.is_none());
         assert_eq!(app.connection, ConnectionState::Connecting);
+    }
+
+    fn finished(app: &mut App, columns: &[&str], rows: &[&[&str]]) {
+        app.handle_database_event(DatabaseEvent::QueryFinished(QueryResult {
+            columns: columns.iter().map(|column| (*column).to_owned()).collect(),
+            rows: rows
+                .iter()
+                .map(|row| row.iter().map(|cell| (*cell).to_owned()).collect())
+                .collect(),
+            elapsed: Duration::from_millis(1),
+            sources: vec![None; columns.len()],
+            command_status: None,
+        }));
+        app.focus = Focus::Results;
+    }
+
+    fn first_column(app: &App) -> Vec<String> {
+        app.result
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row[0].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn results_sort_cycles_and_filter_narrows_rows() {
+        let mut app = app();
+        finished(
+            &mut app,
+            &["n", "name"],
+            &[&["10", "Ada"], &["9", "Linus"], &["100", "Grace"]],
+        );
+
+        app.update(Action::SortResults).await;
+        assert_eq!(first_column(&app), ["9", "10", "100"]);
+        app.update(Action::SortResults).await;
+        assert_eq!(first_column(&app), ["100", "10", "9"]);
+        app.update(Action::SortResults).await;
+        assert_eq!(first_column(&app), ["10", "9", "100"]);
+
+        app.update(Action::StartResultFilter).await;
+        assert!(app.overlay_active());
+        for character in "a".chars() {
+            app.update(Action::OverlayInsert(character)).await;
+        }
+        assert_eq!(first_column(&app), ["10", "100"]);
+        app.update(Action::OverlayAccept).await;
+        assert!(!app.overlay_active());
+        assert_eq!(app.result_filter, "a");
+
+        // Sorting applies within the filter, and Esc clears the filter.
+        app.update(Action::SortResults).await;
+        assert_eq!(first_column(&app), ["10", "100"]);
+        app.update(Action::CloseInspector).await;
+        assert_eq!(app.result.as_ref().unwrap().rows.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn enter_opens_the_full_cell_value_with_pretty_json() {
+        let mut app = app();
+        finished(&mut app, &["payload"], &[&["{\"a\":1}"]]);
+        app.update(Action::ViewResultCell).await;
+        let viewer = app.cell_viewer.as_ref().expect("cell viewer");
+        assert_eq!(viewer.value, "{\n  \"a\": 1\n}");
+        assert_eq!(viewer.title, "payload · row 1");
+        app.update(Action::OverlayCancel).await;
+        assert!(app.cell_viewer.is_none());
     }
 }

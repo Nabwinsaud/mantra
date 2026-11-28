@@ -1,3 +1,5 @@
+use crate::results::{ExportFormat, ExportTarget};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Noop,
@@ -11,6 +13,11 @@ pub enum Action {
     InspectSelectedTable,
     DismissCompletion,
     OverlayDelete,
+    SortResults,
+    StartResultFilter,
+    ViewResultCell,
+    OpenExportMenu,
+    ExportResults(ExportFormat, ExportTarget),
     EnterInsertMode,
     EnterNormalMode,
     EnterVisualMode,

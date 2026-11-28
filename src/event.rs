@@ -210,6 +210,10 @@ pub fn map_key(
                 None
             }
             KeyCode::Char('e') => Some(Action::EditResultCell),
+            KeyCode::Char('s') => Some(Action::SortResults),
+            KeyCode::Char('/') => Some(Action::StartResultFilter),
+            KeyCode::Char('x') => Some(Action::OpenExportMenu),
+            KeyCode::Enter | KeyCode::Char('v') => Some(Action::ViewResultCell),
             KeyCode::Left | KeyCode::Char('h') => Some(Action::MoveLeft),
             KeyCode::Down | KeyCode::Char('j') => Some(Action::MoveDown),
             KeyCode::Up | KeyCode::Char('k') => Some(Action::MoveUp),
