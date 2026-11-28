@@ -289,6 +289,7 @@ pub struct App {
     quit_armed: bool,
     pub keymap: Keymap,
     pub password_prompt: Option<PasswordPrompt>,
+    pub read_only: bool,
     pub result_sort: Option<(usize, SortDirection)>,
     pub result_filter: String,
     pub result_filter_editing: bool,
@@ -375,6 +376,7 @@ impl App {
             quit_armed: false,
             keymap: Keymap::Vim,
             password_prompt: None,
+            read_only: false,
             result_sort: None,
             result_filter: String::new(),
             result_filter_editing: false,
@@ -469,7 +471,12 @@ impl App {
         self.cancel_handle = None;
         self.last_connection_url = Some(url.clone());
         self.last_password = password.clone();
-        if self.database.connect(url, password).await.is_err() {
+        if self
+            .database
+            .connect(url, password, self.read_only)
+            .await
+            .is_err()
+        {
             self.connection = ConnectionState::Disconnected;
             self.error = Some("database worker is unavailable".into());
         }
@@ -527,6 +534,17 @@ impl App {
                 self.completion_hidden = Some((self.cursor, self.query.len()));
             }
             Action::OverlayDelete => self.overlay_delete(),
+            Action::ToggleReadOnly => {
+                let read_only = !self.read_only;
+                if self.connection == ConnectionState::Connected {
+                    if self.database.set_read_only(read_only).await.is_err() {
+                        self.status_message = Some("Database worker is unavailable".into());
+                    }
+                } else {
+                    self.read_only = read_only;
+                    self.status_message = Some(read_only_message(read_only).into());
+                }
+            }
             Action::SortResults => self.cycle_result_sort(),
             Action::StartResultFilter => {
                 if self
@@ -1115,6 +1133,10 @@ impl App {
                     });
                 }
                 self.error = Some(message);
+            }
+            DatabaseEvent::ReadOnlyChanged(read_only) => {
+                self.read_only = read_only;
+                self.status_message = Some(read_only_message(read_only).into());
             }
             DatabaseEvent::ConnectionLost(reason) => {
                 self.connection = ConnectionState::Disconnected;
@@ -2481,6 +2503,14 @@ fn primary_key_predicate(
         .map(|predicates| predicates.join(" AND "))
 }
 
+fn read_only_message(read_only: bool) -> &'static str {
+    if read_only {
+        "Read-only mode on: PostgreSQL will reject writes in this session"
+    } else {
+        "Read-only mode off: writes are allowed"
+    }
+}
+
 pub fn looks_like_connection_string(input: &str) -> bool {
     let input = input.trim();
     input.starts_with("postgres://") || input.starts_with("postgresql://") || input.contains('=')
@@ -2510,6 +2540,11 @@ fn palette_commands(keymap: Keymap) -> Vec<PaletteCommand> {
         command("Cancel running query", "Ctrl-C", Action::CancelQuery),
         command("Connect to a database…", "Space C", Action::OpenConnections),
         command("Reconnect", "Space c", Action::Reconnect),
+        command(
+            "Toggle read-only mode (reject writes)",
+            "--read-only",
+            Action::ToggleReadOnly,
+        ),
         command(
             "New query tab",
             pick("Ctrl-N", "Ctrl-N · Space n"),

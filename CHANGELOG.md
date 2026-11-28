@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- TLS connections with libpq `sslmode` semantics (`prefer` by default, `require`, `verify-ca`,
+  `verify-full`), `sslrootcert`, client certificates, and `sslnegotiation=direct` for
+  TLS-terminating proxies such as Tailscale services.
+- libpq key=value connection strings, `DATABASE_URL` / `PG*` environment variables, and
+  `~/.pgpass`; a 10-second connect timeout and TCP keepalives.
+- Connection failures explain the cause and the next step; dropped connections are detected and
+  `Space c` reconnects; `Ctrl-C` cancels a running query (twice quits).
+- First-run choice between standard and vim editing, a command palette, a connection picker with
+  saved connections (without passwords), and a masked password prompt.
+- Table previews on `Enter`/click, result sorting, filtering, a full-value cell viewer, and
+  CSV/TSV/JSON/Markdown export.
+- `--read-only` sessions and a rebuilt schema diagram (schema groups, column-level routes,
+  focus mode, light/dark themes, Mermaid export).
+
+### Fixed
+
+- `DROP`, `TRUNCATE`, `ALTER … DROP`, and `UPDATE`/`DELETE` without `WHERE` — including after
+  comments or inside `WITH` — now require confirmation; previously only a leading `DELETE` did.
+- Log output no longer draws over the terminal UI; it is written to `mantra.log`.
+- Each schema diagram open no longer starts another local server.
+
 ## 0.2.0 — 2026-09-09
 
 Mantra's next early-development release brings the recent editor, results, and schema

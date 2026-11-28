@@ -42,6 +42,7 @@ jobs:
           cargo test -- --ignored
           postgres_command_counts_and_returning_are_preserved
           plaintext_servers_still_connect_with_the_default_prefer_mode
+          read_only_sessions_reject_writes_with_guidance
         env:
           MANTRA_TEST_DATABASE_URL: postgres://postgres:mantra_test@localhost:5432/postgres
       - name: Verify TLS modes and connection-loss detection
