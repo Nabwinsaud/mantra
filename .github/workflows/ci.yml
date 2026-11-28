@@ -37,7 +37,14 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-targets --all-features
-      - name: Verify PostgreSQL write feedback
-        run: cargo test postgres_command_counts_and_returning_are_preserved -- --ignored
+      - name: Verify PostgreSQL write feedback and plaintext connections
+        run: >-
+          cargo test -- --ignored
+          postgres_command_counts_and_returning_are_preserved
+          plaintext_servers_still_connect_with_the_default_prefer_mode
         env:
           MANTRA_TEST_DATABASE_URL: postgres://postgres:mantra_test@localhost:5432/postgres
+      - name: Verify TLS modes and connection-loss detection
+        run: |
+          eval "$(MANTRA_TLS_DIR=$RUNNER_TEMP/tls scripts/tls-test-server.sh 5498)"
+          cargo test -- --ignored tls_modes_against_a_tls_only_server terminated_connections_are_reported_as_lost

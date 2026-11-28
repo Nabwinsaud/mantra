@@ -22,7 +22,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     init_tracing();
-    let connection_url = env::args().nth(1);
+    let connection_url = env::args()
+        .nth(1)
+        .or_else(database::connection::connection_string_from_env);
     let mut terminal = terminal::TerminalGuard::new(io::stdout())?;
     let (database, mut database_events) = database::DatabaseService::spawn();
     let project_root = env::current_dir()?;
@@ -90,7 +92,11 @@ fn handle_info_flag(argument: Option<&str>) -> bool {
         Some("-h" | "--help") => {
             println!(
                 "Mantra — a keyboard-first PostgreSQL terminal IDE\n\n\
-                 Usage: mantra [POSTGRES_URL]\n\n\
+                 Usage: mantra [CONNECTION]\n\n\
+                 CONNECTION is a URL (postgres://user@host:5432/db?sslmode=require) or\n\
+                 libpq key=value pairs. Without it, DATABASE_URL or PGHOST/PGUSER/PGDATABASE/\n\
+                 PGPASSWORD/PGSSLMODE are used. Passwords may come from ~/.pgpass.\n\
+                 sslmode: disable, prefer (default), require, verify-ca, verify-full.\n\n\
                  Options:\n  -h, --help     Print help\n  -V, --version  Print version"
             );
             true
@@ -99,12 +105,30 @@ fn handle_info_flag(argument: Option<&str>) -> bool {
     }
 }
 
+/// Logs go to a file: anything written to stderr would be drawn over the full-screen UI.
 fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+    let Some(directory) = dirs::state_dir()
+        .or_else(dirs::data_local_dir)
+        .map(|directory| directory.join("mantra"))
+    else {
+        return;
+    };
+    if std::fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("mantra.log"))
+    else {
+        return;
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_env("MANTRA_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(io::stderr)
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file))
         .init();
 }
 

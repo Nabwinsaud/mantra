@@ -7,7 +7,10 @@ use std::{
 
 use crate::{
     action::Action,
-    database::{DatabaseCatalog, DatabaseEvent, DatabaseService, QueryResult, TableDetails},
+    database::{
+        CancelHandle, DatabaseCatalog, DatabaseEvent, DatabaseService, QueryResult, ServerInfo,
+        TableDetails,
+    },
     sql::completion,
     storage::{HistoryEntry, SavedQuery, Storage},
 };
@@ -220,6 +223,10 @@ pub struct App {
     pub query_tabs: Vec<QueryTab>,
     pub active_query_tab: usize,
     pub status_message: Option<String>,
+    pub server: Option<ServerInfo>,
+    cancel_handle: Option<CancelHandle>,
+    last_connection_url: Option<String>,
+    quit_armed: bool,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
     running_statement: Option<String>,
@@ -286,6 +293,10 @@ impl App {
             }],
             active_query_tab: 0,
             status_message: None,
+            server: None,
+            cancel_handle: None,
+            last_connection_url: None,
+            quit_armed: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             running_statement: None,
@@ -298,6 +309,9 @@ impl App {
     pub async fn connect(&mut self, url: String) {
         self.connection = ConnectionState::Connecting;
         self.error = None;
+        self.server = None;
+        self.cancel_handle = None;
+        self.last_connection_url = Some(url.clone());
         if self.database.connect(url).await.is_err() {
             self.connection = ConnectionState::Disconnected;
             self.error = Some("database worker is unavailable".into());
@@ -306,9 +320,36 @@ impl App {
 
     pub async fn update(&mut self, action: Action) {
         let previous_focus = self.focus;
+        if action != Action::Interrupt {
+            self.quit_armed = false;
+        }
         match action {
             Action::Noop => {}
             Action::Quit => self.should_quit = true,
+            Action::Interrupt => {
+                if self.query_running
+                    && let Some(cancel) = &self.cancel_handle
+                {
+                    cancel.cancel();
+                    self.status_message = Some("Cancelling the running query…".into());
+                } else if self.quit_armed {
+                    self.should_quit = true;
+                } else {
+                    self.quit_armed = true;
+                    self.status_message = Some("Press Ctrl-C again to quit".into());
+                }
+            }
+            Action::Reconnect => match self.last_connection_url.clone() {
+                Some(url) if self.connection != ConnectionState::Connecting => {
+                    self.connect(url).await;
+                    self.status_message = Some("Reconnecting…".into());
+                }
+                Some(_) => {}
+                None => {
+                    self.status_message =
+                        Some("No connection yet: start Mantra with a PostgreSQL URL".into());
+                }
+            },
             Action::EnterInsertMode => {
                 self.mode = Mode::Insert;
                 self.visual_anchor = None;
@@ -826,8 +867,12 @@ impl App {
                 completion_items,
                 relation_items,
                 catalog,
+                server,
+                cancel,
             } => {
                 self.connection = ConnectionState::Connected;
+                self.server = Some(server);
+                self.cancel_handle = cancel;
                 self.database_name = Some(database_name.clone());
                 self.completion_items = completion_items;
                 self.relation_items = relation_items;
@@ -841,7 +886,19 @@ impl App {
             DatabaseEvent::ConnectionFailed(message) => {
                 self.connection = ConnectionState::Disconnected;
                 self.database_name = None;
+                self.server = None;
                 self.error = Some(message);
+            }
+            DatabaseEvent::ConnectionLost(reason) => {
+                self.connection = ConnectionState::Disconnected;
+                self.cancel_handle = None;
+                self.query_running = false;
+                self.running_statement = None;
+                self.inspector_loading = false;
+                self.schema_diagram_loading = false;
+                self.error = Some(format!(
+                    "Connection lost: {reason}. Press Space c to reconnect."
+                ));
             }
             DatabaseEvent::QueryFinished(result) => {
                 self.query_running = false;
@@ -897,6 +954,9 @@ impl App {
             }
             DatabaseEvent::QueryFailed(message) => {
                 self.query_running = false;
+                if self.status_message.as_deref() == Some("Cancelling the running query…") {
+                    self.status_message = Some("Query cancelled".into());
+                }
                 if let Some(statement) = self.running_statement.take()
                     && let Some(database_name) = self.database_name.as_deref()
                 {
@@ -2489,6 +2549,13 @@ mod tests {
             completion_items: Vec::new(),
             relation_items: Vec::new(),
             catalog: DatabaseCatalog::default(),
+            server: ServerInfo {
+                endpoint: "localhost:5432/app".into(),
+                version: "17.0".into(),
+                encrypted: false,
+                local: true,
+            },
+            cancel: None,
         });
         assert_eq!(app.saved_query_id, Some(saved_id));
         app.query = "SELECT 2;".into();

@@ -86,11 +86,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .split(frame.area());
 
     frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled(
-            " MANTRA",
-            Style::default().add_modifier(Modifier::BOLD),
-        )]))
-        .block(Block::default().borders(Borders::ALL)),
+        Paragraph::new(connection_header(app)).block(Block::default().borders(Borders::ALL)),
         outer[0],
     );
 
@@ -132,11 +128,79 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
 }
 
+/// Header line: product, database, endpoint, server version, encryption, and locality.
+fn connection_header(app: &App) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        " MANTRA ",
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    let dim = Style::default().fg(Color::DarkGray);
+    match (app.connection, &app.server) {
+        (ConnectionState::Connecting, _) => {
+            spans.push(Span::styled(
+                " ◌ connecting…",
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        (ConnectionState::Connected, Some(server)) => {
+            spans.push(Span::styled(" ● ", Style::default().fg(Color::Green)));
+            spans.push(Span::styled(
+                app.database_name.clone().unwrap_or_default(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(format!("  {}", server.endpoint), dim));
+            if !server.version.is_empty() {
+                spans.push(Span::styled(
+                    format!("  PostgreSQL {}", server.version),
+                    dim,
+                ));
+            }
+            spans.push(if server.encrypted {
+                Span::styled("  TLS", Style::default().fg(Color::Green))
+            } else if server.local {
+                Span::styled("  no TLS", dim)
+            } else {
+                Span::styled("  UNENCRYPTED", Style::default().fg(Color::Yellow))
+            });
+            if !server.local {
+                spans.push(Span::styled(
+                    "  REMOTE",
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
+        (ConnectionState::Connected, None) => {
+            spans.push(Span::styled(" ● ", Style::default().fg(Color::Green)));
+            spans.push(Span::raw(app.database_name.clone().unwrap_or_default()));
+        }
+        (ConnectionState::Disconnected, _) if app.server.is_some() || app.error.is_some() => {
+            spans.push(Span::styled(
+                " ● disconnected  ·  Space c reconnect",
+                Style::default().fg(Color::Red),
+            ));
+        }
+        (ConnectionState::Disconnected, _) => {
+            spans.push(Span::styled(" ○ not connected", dim));
+        }
+    }
+    Line::from(spans)
+}
+
 fn draw_explorer(frame: &mut Frame, area: Rect, app: &App) {
     let text = match app.connection {
-        ConnectionState::Disconnected => vec![Line::from(" No connection")],
+        ConnectionState::Disconnected if app.catalog.schemas.is_empty() => vec![
+            Line::from(" Not connected"),
+            Line::from(""),
+            Line::styled(
+                " Run: mantra postgres://user@host/db",
+                Style::default().fg(Color::DarkGray),
+            ),
+            Line::styled(" or set DATABASE_URL", Style::default().fg(Color::DarkGray)),
+        ],
         ConnectionState::Connecting => vec![Line::from(" Connecting…")],
-        ConnectionState::Connected => app
+        ConnectionState::Connected | ConnectionState::Disconnected => app
             .explorer_entries()
             .iter()
             .enumerate()
@@ -358,14 +422,46 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
     });
     let block = panel_block(&format!("Results{position}"), app.focus == Focus::Results);
     if let Some(error) = &app.error {
+        let mut lines = Vec::new();
+        let (message, hint) = error
+            .split_once(" — ")
+            .map_or((error.as_str(), None), |(message, hint)| {
+                (message, Some(hint))
+            });
+        lines.push(Line::styled(
+            message.to_owned(),
+            Style::default().fg(Color::Red),
+        ));
+        if let Some(hint) = hint {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "Hint ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(hint.to_owned(), Style::default().fg(Color::Yellow)),
+            ]));
+        }
         frame.render_widget(
-            Paragraph::new(error.as_str())
-                .style(Style::default().fg(Color::Red))
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
                 .block(block),
             area,
         );
     } else if app.query_running {
-        frame.render_widget(Paragraph::new("Running…").block(block), area);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from("Running…"),
+                Line::styled(
+                    "Ctrl-C cancels the query",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
+            .block(block),
+            area,
+        );
     } else if let Some(result) = &app.result {
         if result.columns.is_empty() || result.rows.is_empty() {
             let message = result
@@ -1219,6 +1315,8 @@ fn draw_help(frame: &mut Frame) {
         key_line("Space f s", "Save current SQL as a new query"),
         key_line("? / F1", "Open or close this cheat sheet"),
         key_line("q", "Quit from NORMAL mode"),
+        key_line("Ctrl-C", "Cancel running query · twice to quit"),
+        key_line("Space c", "Reconnect"),
         key_line("Ctrl-c", "Quit from anywhere"),
         Line::from(""),
         Line::styled(
