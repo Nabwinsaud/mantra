@@ -43,7 +43,7 @@ jobs:
           cd packaging/arch
           su builder -c 'makepkg --printsrcinfo' > generated.SRCINFO
           diff --unified .SRCINFO generated.SRCINFO
-          package="$(find . -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          package="$(find . -maxdepth 1 -name '*.pkg.tar.zst' ! -name '*-debug-*' -print -quit)"
           test -n "$package"
           namcap PKGBUILD "$package"
 
@@ -51,7 +51,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          package="$(find packaging/arch -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          package="$(find packaging/arch -maxdepth 1 -name '*.pkg.tar.zst' ! -name '*-debug-*' -print -quit)"
           pacman -U --noconfirm "$package"
           test "$(mantra --version)" = "mantra 0.1.1"
           pacman -R --noconfirm mantra
