@@ -1,465 +1,868 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import ELK from 'elkjs/lib/elk.bundled.js';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   BackgroundVariant,
   Controls,
-  Handle,
   MiniMap,
-  Position,
   ReactFlow,
   ReactFlowProvider,
-  useEdgesState,
+  applyNodeChanges,
   useNodesInitialized,
-  useNodesState,
   useReactFlow,
-  type Edge,
-  type Node,
-  type NodeProps,
+  type NodeChange,
 } from '@xyflow/react';
 import {
-  Columns3,
-  Command,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronDown,
+  Copy,
+  Crosshair,
   Database,
-  Focus,
+  Download,
+  Eye,
+  EyeOff,
   KeyRound,
-  LayoutDashboard,
   Link2,
   LoaderCircle,
+  Moon,
+  PanelLeft,
+  PanelLeftClose,
+  RefreshCw,
+  Scan,
   Search,
+  Sun,
   Table2,
   X,
 } from 'lucide-react';
-import type {
-  DiagramRelationship,
-  DiagramTable,
-  SchemaDiagram,
-} from './types';
+import type { DiagramRelationship, DiagramTable, SchemaDiagram } from './types';
 import {
-  RelationshipEdge as RelationshipEdgeComponent,
-  type RelationshipEdgeData,
-} from './relationship-edge';
+  layoutDiagram,
+  relationId,
+  schemaColors,
+  tableStats,
+  type Density,
+  type DiagramNode,
+  type RelationshipEdge as RelationshipEdgeType,
+  type TableNode,
+} from './layout';
+import { GroupNodeView, TableNodeView, compactNumber, shortType } from './nodes';
+import { RelationshipEdge } from './relationship-edge';
+import { copyText, download, quoteIdentifier, toMermaid } from './export';
 
-type TableNodeData = Record<string, unknown> & {
-  table: DiagramTable;
-  incoming: number;
-  outgoing: number;
-  parentColumns: string[];
-  childColumns: string[];
+const nodeTypes = { databaseTable: TableNodeView, schemaGroup: GroupNodeView };
+const edgeTypes = { relationship: RelationshipEdge };
+type Theme = 'dark' | 'light';
+
+/** Leaves room for the floating toolbar so fitted diagrams are never hidden beneath it. */
+const FIT_PADDING = { top: '64px', right: '24px', bottom: '24px', left: '24px' } as const;
+
+const isTyping = () => {
+  const element = document.activeElement;
+  return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement;
 };
 
-type TableNode = Node<TableNodeData, 'databaseTable'>;
-type RelationshipEdge = Edge<RelationshipEdgeData, 'relationship'>;
-
-const elk = new ELK();
-const NODE_WIDTH = 304;
-const HEADER_HEIGHT = 64;
-const COLUMN_HEIGHT = 28;
-const NODE_FOOTER = 12;
-
-const relationId = (schema: string, table: string) => `${schema}.${table}`;
-const handleId = (role: 'parent' | 'child', column: string) =>
-  `${role}:${column}`;
-
-function DatabaseTableNode({ data, selected }: NodeProps<TableNode>) {
-  const { table, incoming, outgoing, parentColumns, childColumns } = data;
-  return (
-    <article className={`table-node ${selected ? 'is-selected' : ''}`}>
-      <header className="table-node__header">
-        <div className="table-node__identity">
-          <span className="table-node__schema">{table.schema}</span>
-          <strong>{table.name}</strong>
-        </div>
-        <span className="table-node__kind">{table.kind}</span>
-      </header>
-
-      <div className="table-node__meta">
-        <span>{table.columns.length} columns</span>
-        <span>{incoming + outgoing} relations</span>
-        {table.kind.includes('table') && (
-          <span>~{table.estimated_rows.toLocaleString()} rows</span>
-        )}
-      </div>
-
-      <div className="table-node__columns">
-        {table.columns.map((column) => {
-          const isParentColumn = parentColumns.includes(column.name);
-          const isChildColumn = childColumns.includes(column.name);
-          return (
-          <div
-            className={`column-row ${isParentColumn || isChildColumn ? 'is-related' : ''}`}
-            key={column.name}
-          >
-            {isChildColumn && (
-              <Handle
-                id={handleId('child', column.name)}
-                type="target"
-                position={Position.Left}
-                className="column-handle column-handle--child"
-              />
-            )}
-            <div className="column-row__name">
-              {column.primary_key && (
-                <KeyRound aria-label="Primary key" className="column-key" size={13} />
-              )}
-              <span>{column.name}</span>
-              {column.unique && !column.primary_key && (
-                <span className="column-unique" title="Unique">UQ</span>
-              )}
-              {isChildColumn && <span className="column-foreign" title="Foreign key">FK</span>}
-            </div>
-            <div className="column-row__type">
-              <span>{column.data_type}</span>
-              {column.nullable && <i>nullable</i>}
-            </div>
-            {isParentColumn && (
-              <Handle
-                id={handleId('parent', column.name)}
-                type="source"
-                position={Position.Right}
-                className="column-handle column-handle--parent"
-              />
-            )}
-          </div>
-          );
-        })}
-      </div>
-    </article>
+function tableMatches(table: DiagramTable, query: string) {
+  if (!query) return true;
+  if (`${table.schema}.${table.name}`.toLocaleLowerCase().includes(query)) return true;
+  return table.columns.some((column) =>
+    `${column.name} ${column.data_type}`.toLocaleLowerCase().includes(query),
   );
 }
 
-const nodeTypes = { databaseTable: DatabaseTableNode };
-const edgeTypes = { relationship: RelationshipEdgeComponent };
-
-async function layoutDiagram(diagram: SchemaDiagram) {
-  const counts = new Map<string, { incoming: number; outgoing: number }>();
-  const parentColumns = new Map<string, Set<string>>();
-  const childColumns = new Map<string, Set<string>>();
-  for (const table of diagram.tables) {
-    const id = relationId(table.schema, table.name);
-    counts.set(id, { incoming: 0, outgoing: 0 });
-    parentColumns.set(id, new Set());
-    childColumns.set(id, new Set());
-  }
-  for (const relationship of diagram.relationships) {
-    const source = relationId(relationship.source_schema, relationship.source_table);
-    const target = relationId(relationship.target_schema, relationship.target_table);
-    const sourceCount = counts.get(source);
-    const targetCount = counts.get(target);
-    if (sourceCount) sourceCount.outgoing += 1;
-    if (targetCount) targetCount.incoming += 1;
-    relationship.source_columns.forEach((column) => childColumns.get(source)?.add(column));
-    relationship.target_columns.forEach((column) => parentColumns.get(target)?.add(column));
-  }
-
-  const graph = await elk.layout({
-    id: 'root',
-    layoutOptions: {
-      'elk.algorithm': 'layered',
-      'elk.direction': 'RIGHT',
-      'elk.edgeRouting': 'ORTHOGONAL',
-      'elk.layered.spacing.nodeNodeBetweenLayers': '132',
-      'elk.spacing.nodeNode': '64',
-      'elk.spacing.componentComponent': '92',
-      'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
-    },
-    children: diagram.tables.map((table) => ({
-      id: relationId(table.schema, table.name),
-      width: NODE_WIDTH,
-      height: HEADER_HEIGHT + table.columns.length * COLUMN_HEIGHT + NODE_FOOTER,
-    })),
-    edges: diagram.relationships.map((relationship, index) => ({
-      id: `${relationship.name}-${index}`,
-      sources: [relationId(relationship.target_schema, relationship.target_table)],
-      targets: [relationId(relationship.source_schema, relationship.source_table)],
-    })),
-  });
-
-  const positions = new Map(
-    graph.children?.map((node) => [node.id, { x: node.x ?? 0, y: node.y ?? 0 }]),
-  );
-  const nodes: TableNode[] = diagram.tables.map((table) => {
-    const id = relationId(table.schema, table.name);
-    const count = counts.get(id) ?? { incoming: 0, outgoing: 0 };
-    const height = HEADER_HEIGHT + table.columns.length * COLUMN_HEIGHT + NODE_FOOTER;
-    return {
-      id,
-      type: 'databaseTable',
-      position: positions.get(id) ?? { x: 0, y: 0 },
-      initialWidth: NODE_WIDTH,
-      initialHeight: height,
-      data: {
-        table,
-        ...count,
-        parentColumns: [...(parentColumns.get(id) ?? [])],
-        childColumns: [...(childColumns.get(id) ?? [])],
-      },
-    };
-  });
-  const edges: RelationshipEdge[] = diagram.relationships.map((relationship, index) => ({
-    id: `${relationship.name}-${index}`,
-    source: relationId(relationship.target_schema, relationship.target_table),
-    target: relationId(relationship.source_schema, relationship.source_table),
-    sourceHandle: handleId('parent', relationship.target_columns[0] ?? ''),
-    targetHandle: handleId('child', relationship.source_columns[0] ?? ''),
-    type: 'relationship',
-    data: { relationship },
-  }));
-  return { nodes, edges };
-}
-
-function SchemaCanvas({ diagram }: { diagram: SchemaDiagram }) {
-  const [nodes, setNodes, onNodesChange] = useNodesState<TableNode>([]);
-  const [edges, setEdges, onEdgesChange] = useEdgesState<RelationshipEdge>([]);
-  const [query, setQuery] = useState('');
-  const [schema, setSchema] = useState('all');
-  const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
-  const [layoutBusy, setLayoutBusy] = useState(true);
+function SchemaCanvas({
+  diagram,
+  reload,
+  reloading,
+  theme,
+  toggleTheme,
+}: {
+  diagram: SchemaDiagram;
+  reload: () => void;
+  reloading: boolean;
+  theme: Theme;
+  toggleTheme: () => void;
+}) {
   const { fitView } = useReactFlow();
+  const [nodes, setNodes] = useState<DiagramNode[]>([]);
+  const [edges, setEdges] = useState<RelationshipEdgeType[]>([]);
+  const [density, setDensity] = useState<Density>(() => (diagram.tables.length > 16 ? 'keys' : 'full'));
+  const [hiddenSchemas, setHiddenSchemas] = useState<Set<string>>(new Set());
+  const [query, setQuery] = useState('');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
+  const [focusRelated, setFocusRelated] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [layoutBusy, setLayoutBusy] = useState(true);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const pendingFit = useRef(true);
+  const layoutPositions = useRef(new Map<string, { x: number; y: number }>());
   const nodesInitialized = useNodesInitialized();
 
   const schemas = useMemo(
     () => [...new Set(diagram.tables.map((table) => table.schema))].sort(),
     [diagram.tables],
   );
-  const selectedTable = diagram.tables.find(
-    (table) => relationId(table.schema, table.name) === selectedTableId,
+  const colors = useMemo(() => schemaColors(schemas), [schemas]);
+  const stats = useMemo(() => tableStats(diagram), [diagram]);
+  const tablesById = useMemo(
+    () => new Map(diagram.tables.map((table) => [relationId(table.schema, table.name), table])),
+    [diagram.tables],
   );
-  const selectedRelationships = selectedTableId
-    ? diagram.relationships.filter(
-        (relationship) =>
-          relationId(relationship.source_schema, relationship.source_table) === selectedTableId ||
-          relationId(relationship.target_schema, relationship.target_table) === selectedTableId,
-      )
-    : [];
+  const normalizedQuery = query.trim().toLocaleLowerCase();
 
-  const performLayout = useCallback(async () => {
-    setLayoutBusy(true);
-    const layout = await layoutDiagram(diagram);
-    setNodes(layout.nodes);
-    setEdges(layout.edges);
-    setLayoutBusy(false);
-  }, [diagram, setEdges, setNodes]);
+  const notify = useCallback((message: string) => {
+    setToast(message);
+    window.setTimeout(() => setToast((current) => (current === message ? null : current)), 1800);
+  }, []);
 
-  useEffect(() => {
-    void performLayout();
-  }, [performLayout]);
-
-  useEffect(() => {
-    if (nodesInitialized && !layoutBusy && nodes.length > 0) {
-      window.setTimeout(() => fitView({ padding: 0.12, duration: 500 }), 20);
+  // "Related only" lays out just the selected table and its direct neighbours.
+  const focusKey = useMemo(() => {
+    if (!focusRelated || !selectedId) return '';
+    const related = new Set([selectedId]);
+    for (const relationship of diagram.relationships) {
+      const child = relationId(relationship.source_schema, relationship.source_table);
+      const parent = relationId(relationship.target_schema, relationship.target_table);
+      if (child === selectedId) related.add(parent);
+      if (parent === selectedId) related.add(child);
     }
-  }, [fitView, layoutBusy, nodes.length, nodesInitialized]);
+    return [...related].sort().join('\n');
+  }, [diagram.relationships, focusRelated, selectedId]);
 
   useEffect(() => {
-    const normalized = query.trim().toLocaleLowerCase();
-    setNodes((current) =>
-      current.map((node) => {
-        const table = node.data.table;
-        const schemaMatches = schema === 'all' || table.schema === schema;
-        const textMatches =
-          !normalized ||
-          `${table.schema}.${table.name}`.toLocaleLowerCase().includes(normalized) ||
-          table.columns.some((column) =>
-            `${column.name} ${column.data_type}`.toLocaleLowerCase().includes(normalized),
-          );
-        const visible = schemaMatches && textMatches;
-        return { ...node, hidden: !schemaMatches, style: { opacity: visible ? 1 : 0.16 } };
-      }),
+    let cancelled = false;
+    setLayoutBusy(true);
+    const aspect = Math.max(0.8, Math.min(2.4, (window.innerWidth - 280) / window.innerHeight));
+    const onlyTables = focusKey ? new Set(focusKey.split('\n')) : undefined;
+    void layoutDiagram(diagram, density, hiddenSchemas, colors, aspect, onlyTables).then((layout) => {
+      if (cancelled) return;
+      layoutPositions.current = new Map(layout.nodes.map((node) => [node.id, node.position]));
+      setNodes(layout.nodes);
+      setEdges(layout.edges);
+      setLayoutBusy(false);
+      pendingFit.current = true;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [colors, density, diagram, focusKey, hiddenSchemas]);
+
+  useEffect(() => {
+    if (!layoutBusy && nodesInitialized && pendingFit.current && nodes.length > 0) {
+      pendingFit.current = false;
+      const padding = selectedId ? { ...FIT_PADDING, right: '420px' as const } : FIT_PADDING;
+      window.requestAnimationFrame(() => void fitView({ padding, duration: 300, maxZoom: 1.2 }));
+    }
+  }, [fitView, layoutBusy, nodes.length, nodesInitialized, selectedId]);
+
+  // Nodes moved by dragging (or whose schema group moved) no longer match the computed routes.
+  const movedNodes = useMemo(() => {
+    const moved = new Set<string>();
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    const hasMoved = (id: string | undefined): boolean => {
+      if (!id) return false;
+      const node = byId.get(id);
+      const original = layoutPositions.current.get(id);
+      if (!node || !original) return false;
+      return node.position.x !== original.x || node.position.y !== original.y || hasMoved(node.parentId);
+    };
+    for (const node of nodes) if (hasMoved(node.id)) moved.add(node.id);
+    return moved;
+  }, [nodes]);
+
+  useEffect(() => {
+    if (selectedId && !tablesById.has(selectedId)) setSelectedId(null);
+  }, [selectedId, tablesById]);
+
+  const neighbours = useMemo(() => {
+    if (!selectedId) return null;
+    const related = new Set([selectedId]);
+    for (const edge of edges) {
+      if (edge.source === selectedId) related.add(edge.target);
+      if (edge.target === selectedId) related.add(edge.source);
+    }
+    return related;
+  }, [edges, selectedId]);
+
+  const matches = useMemo(() => {
+    if (!normalizedQuery) return null;
+    return new Set(
+      diagram.tables
+        .filter((table) => tableMatches(table, normalizedQuery))
+        .map((table) => relationId(table.schema, table.name)),
     );
-  }, [query, schema, setNodes]);
+  }, [diagram.tables, normalizedQuery]);
+
+  const displayNodes = useMemo(
+    () =>
+      nodes.map((node) => {
+        if (node.type !== 'databaseTable') {
+          const hasVisibleChild =
+            !focusRelated ||
+            !neighbours ||
+            nodes.some((child) => child.parentId === node.id && neighbours.has(child.id));
+          return { ...node, hidden: !hasVisibleChild };
+        }
+        const outsideFocus = Boolean(neighbours && !neighbours.has(node.id));
+        const dimmed = outsideFocus || Boolean(matches && !matches.has(node.id));
+        return {
+          ...node,
+          selected: node.id === selectedId,
+          hidden: focusRelated && outsideFocus,
+          data: { ...node.data, dimmed, matched: Boolean(matches?.has(node.id)) },
+        } as TableNode;
+      }),
+    [focusRelated, matches, neighbours, nodes, selectedId],
+  );
+
+  const displayEdges = useMemo(
+    () =>
+      edges.map((edge) => {
+        const touchesSelection = Boolean(
+          selectedId && (edge.source === selectedId || edge.target === selectedId),
+        );
+        const highlighted = touchesSelection || edge.id === hoveredEdge;
+        const dimmed =
+          (Boolean(selectedId) && !touchesSelection) ||
+          Boolean(matches && !(matches.has(edge.source) || matches.has(edge.target)));
+        return {
+          ...edge,
+          zIndex: highlighted ? 3 : 1,
+          hidden: focusRelated && Boolean(selectedId) && !touchesSelection,
+          data: {
+            ...edge.data!,
+            route:
+              movedNodes.has(edge.source) || movedNodes.has(edge.target) ? undefined : edge.data!.route,
+            highlighted,
+            hovered: edge.id === hoveredEdge,
+            dimmed: dimmed && !highlighted,
+          },
+        };
+      }),
+    [edges, focusRelated, hoveredEdge, matches, movedNodes, selectedId],
+  );
+
+  const onNodesChange = useCallback(
+    (changes: NodeChange<DiagramNode>[]) =>
+      setNodes((current) =>
+        applyNodeChanges(
+          changes.filter((change) => change.type !== 'select'),
+          current,
+        ),
+      ),
+    [],
+  );
+
+  // The inspector covers the right 384px, so frame focused tables to its left.
+  const selectedPanelPadding = '420px';
+  const focusTable = useCallback(
+    (id: string, zoom = true) => {
+      setSelectedId(id);
+      if (!zoom) return;
+      const related = new Set([id]);
+      for (const edge of edges) {
+        if (edge.source === id) related.add(edge.target);
+        if (edge.target === id) related.add(edge.source);
+      }
+      window.requestAnimationFrame(
+        () =>
+          void fitView({
+            nodes: [...related].map((nodeId) => ({ id: nodeId })),
+            padding: { top: '80px', right: selectedPanelPadding, bottom: '40px', left: '40px' },
+            duration: 450,
+            maxZoom: 1.15,
+          }),
+      );
+    },
+    [edges, fitView],
+  );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === '/' && document.activeElement?.tagName !== 'INPUT') {
+      if (event.key === 'Escape') {
+        if (isTyping()) {
+          setQuery('');
+          searchRef.current?.blur();
+        } else if (selectedId) {
+          setSelectedId(null);
+          setFocusRelated(false);
+        } else {
+          setQuery('');
+        }
+        setExportOpen(false);
+        return;
+      }
+      if (isTyping() || event.metaKey || event.ctrlKey || event.altKey) return;
+      const actions: Record<string, () => void> = {
+        '/': () => searchRef.current?.focus(),
+        f: () => void fitView({ padding: FIT_PADDING, duration: 350 }),
+        '1': () => setDensity('full'),
+        '2': () => setDensity('keys'),
+        '3': () => setDensity('compact'),
+        r: () => selectedId && setFocusRelated((value) => !value),
+        t: toggleTheme,
+        b: () => setSidebarOpen((value) => !value),
+      };
+      const action = actions[event.key];
+      if (action) {
         event.preventDefault();
-        document.querySelector<HTMLInputElement>('#schema-search')?.focus();
-      } else if (event.key === 'Escape') {
-        setQuery('');
-        setSelectedTableId(null);
-        document.querySelector<HTMLInputElement>('#schema-search')?.blur();
-      } else if (event.key.toLowerCase() === 'f' && document.activeElement?.tagName !== 'INPUT') {
-        void fitView({ padding: 0.12, duration: 400 });
+        action();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [fitView]);
+  }, [fitView, selectedId, toggleTheme]);
+
+  const selectedTable = selectedId ? tablesById.get(selectedId) : undefined;
+  const visibleTables = diagram.tables.filter(
+    (table) => !hiddenSchemas.has(table.schema) && tableMatches(table, normalizedQuery),
+  );
+
+  const toggleSchema = (schema: string) =>
+    setHiddenSchemas((current) => {
+      const next = new Set(current);
+      if (next.has(schema)) next.delete(schema);
+      else if (schemas.length - next.size > 1) next.add(schema);
+      return next;
+    });
+
+  const exportMermaid = async (mode: 'copy' | 'download') => {
+    const source = toMermaid(diagram);
+    setExportOpen(false);
+    if (mode === 'download') {
+      download(`${diagram.database}-schema.mmd`, source, 'text/plain');
+      notify('Downloaded Mermaid diagram');
+    } else {
+      notify((await copyText(source)) ? 'Copied Mermaid ER diagram' : 'Copy failed');
+    }
+  };
 
   return (
-    <div className="schema-shell">
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand__mark"><Database size={18} /></div>
-          <div>
-            <span>MANTRA</span>
-            <strong>{diagram.database}</strong>
-          </div>
-        </div>
-
-        <div className="search-box">
-          <Search size={16} />
-          <input
-            id="schema-search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Find a table, column, or type"
-            autoComplete="off"
-          />
-          <kbd>/</kbd>
-        </div>
-
-        <div className="topbar__actions">
-          <button onClick={() => void fitView({ padding: 0.12, duration: 400 })}>
-            <Focus size={15} /> Fit
-          </button>
-          <button onClick={() => void performLayout()} disabled={layoutBusy}>
-            {layoutBusy ? <LoaderCircle className="spin" size={15} /> : <LayoutDashboard size={15} />}
-            Layout
-          </button>
-        </div>
-      </header>
-
-      <div className="schema-strip">
-        <div className="metric"><Table2 size={15} /><b>{diagram.tables.length}</b> tables</div>
-        <div className="metric"><Columns3 size={15} /><b>{diagram.tables.reduce((sum, table) => sum + table.columns.length, 0)}</b> columns</div>
-        <div className="metric"><Link2 size={15} /><b>{diagram.relationships.length}</b> foreign keys</div>
-        <div className="metric relation-legend"><b>||</b> one <b>o&#123;</b> many</div>
-        <div className="schema-filter" role="group" aria-label="Filter schemas">
-          {['all', ...schemas].map((name) => (
+    <div className={`schema-shell ${sidebarOpen ? '' : 'sidebar-closed'}`}>
+      {sidebarOpen && (
+        <aside className="sidebar">
+          <div className="sidebar__brand">
+            <div className="brand-mark">
+              <Database size={16} />
+            </div>
+            <div>
+              <span>Mantra schema</span>
+              <strong title={diagram.database}>{diagram.database}</strong>
+            </div>
             <button
-              className={schema === name ? 'is-active' : ''}
-              key={name}
-              onClick={() => setSchema(name)}
+              className="icon-button"
+              onClick={() => setSidebarOpen(false)}
+              title="Hide sidebar (b)"
+              aria-label="Hide sidebar"
             >
-              {name}
+              <PanelLeftClose size={16} />
             </button>
-          ))}
-        </div>
-      </div>
+          </div>
+
+          <div className="sidebar__stats">
+            <span>
+              <b>{diagram.tables.length}</b> tables
+            </span>
+            <span>
+              <b>{diagram.relationships.length}</b> foreign keys
+            </span>
+            <span>
+              <b>{schemas.length}</b> {schemas.length === 1 ? 'schema' : 'schemas'}
+            </span>
+          </div>
+
+          <label className="search-box">
+            <Search size={15} />
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && visibleTables[0]) {
+                  focusTable(relationId(visibleTables[0].schema, visibleTables[0].name));
+                  searchRef.current?.blur();
+                }
+              }}
+              placeholder="Search tables, columns, types"
+              autoComplete="off"
+              spellCheck={false}
+              aria-label="Search tables, columns, and types"
+            />
+            {query ? (
+              <button className="icon-button" onClick={() => setQuery('')} aria-label="Clear search">
+                <X size={14} />
+              </button>
+            ) : (
+              <kbd>/</kbd>
+            )}
+          </label>
+
+          {schemas.length > 1 && (
+            <section className="sidebar__section">
+              <h3>Schemas</h3>
+              {schemas.map((schema) => {
+                const hidden = hiddenSchemas.has(schema);
+                const count = diagram.tables.filter((table) => table.schema === schema).length;
+                return (
+                  <button
+                    key={schema}
+                    className={`schema-toggle ${hidden ? 'is-hidden' : ''}`}
+                    onClick={() => toggleSchema(schema)}
+                    title={hidden ? `Show ${schema}` : `Hide ${schema}`}
+                  >
+                    <span className="swatch" style={{ background: colors.get(schema) }} />
+                    <span className="schema-toggle__name">{schema}</span>
+                    <span className="count">{count}</span>
+                    {hidden ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </button>
+                );
+              })}
+            </section>
+          )}
+
+          <section className="sidebar__section sidebar__tables">
+            <h3>
+              Tables
+              {normalizedQuery && <span className="count">{visibleTables.length} matches</span>}
+            </h3>
+            {visibleTables.length === 0 && <p className="empty-copy">No tables match “{query}”.</p>}
+            <div className="table-list">
+              {visibleTables.map((table) => {
+                const id = relationId(table.schema, table.name);
+                const tableStat = stats.get(id);
+                return (
+                  <button
+                    key={id}
+                    className={`table-list__item ${id === selectedId ? 'is-active' : ''}`}
+                    onClick={() => focusTable(id)}
+                    title={`${table.schema}.${table.name}`}
+                  >
+                    <span className="swatch" style={{ background: colors.get(table.schema) }} />
+                    <span className="table-list__name">
+                      {schemas.length > 1 && <em>{table.schema}.</em>}
+                      {table.name}
+                    </span>
+                    <span className="count">
+                      {(tableStat?.incoming ?? 0) + (tableStat?.outgoing ?? 0) > 0 && <Link2 size={11} />}
+                      {table.columns.length}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <footer className="sidebar__keys">
+            <span><kbd>/</kbd> search</span>
+            <span><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> detail</span>
+            <span><kbd>f</kbd> fit</span>
+            <span><kbd>r</kbd> related</span>
+            <span><kbd>t</kbd> theme</span>
+          </footer>
+        </aside>
+      )}
 
       <main className="canvas-wrap">
-        <ReactFlow<TableNode, RelationshipEdge>
-          nodes={nodes}
-          edges={edges.map((edge) => {
-            const connected = !selectedTableId || edge.source === selectedTableId || edge.target === selectedTableId;
-            return {
-              ...edge,
-              animated: Boolean(selectedTableId && connected),
-              style: { opacity: connected ? 0.88 : 0.09 },
-            };
-          })}
-          nodeTypes={nodeTypes}
-          edgeTypes={edgeTypes}
-          onNodesChange={onNodesChange}
-          onEdgesChange={onEdgesChange}
-          onNodeClick={(_, node) => setSelectedTableId(node.id)}
-          onPaneClick={() => setSelectedTableId(null)}
-          nodesConnectable={false}
-          edgesReconnectable={false}
-          minZoom={0.08}
-          maxZoom={2}
-          proOptions={{ hideAttribution: true }}
-          fitView
-        >
-          <Background color="#2a3042" gap={28} size={1} variant={BackgroundVariant.Dots} />
-          {diagram.tables.length > 12 && (
-            <MiniMap
-              nodeColor={(node) => node.selected ? '#d8ae6a' : '#72a7ff'}
-              maskColor="rgba(8, 10, 16, 0.78)"
-              pannable
-              zoomable
-            />
+        <div className="toolbar">
+          {!sidebarOpen && (
+            <button className="tool" onClick={() => setSidebarOpen(true)} title="Show sidebar (b)">
+              <PanelLeft size={15} />
+              <span className="tool__db">{diagram.database}</span>
+            </button>
           )}
-          <Controls showInteractive={false} />
-        </ReactFlow>
-
-        <div className="canvas-hint">
-          <span><Command size={13} /> / search</span>
-          <span>F fit</span>
-          <span>drag to arrange</span>
-          <span>click a relation for details</span>
-          <span>scroll to zoom</span>
+          <div className="segmented" role="radiogroup" aria-label="Column detail">
+            {(
+              [
+                ['full', 'All columns'],
+                ['keys', 'Keys'],
+                ['compact', 'Tables'],
+              ] as const
+            ).map(([value, label], index) => (
+              <button
+                key={value}
+                role="radio"
+                aria-checked={density === value}
+                className={density === value ? 'is-active' : ''}
+                onClick={() => setDensity(value)}
+                title={`${label} (${index + 1})`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="toolbar__spacer" />
+          <button
+            className={`tool ${focusRelated ? 'is-active' : ''}`}
+            onClick={() => setFocusRelated((value) => !value)}
+            disabled={!selectedId}
+            title="Show only the selected table and its relations (r)"
+          >
+            <Crosshair size={15} /> Related only
+          </button>
+          <button className="tool" onClick={() => void fitView({ padding: FIT_PADDING, duration: 350 })} title="Fit to screen (f)">
+            <Scan size={15} /> Fit
+          </button>
+          <div className="menu">
+            <button className="tool" onClick={() => setExportOpen((value) => !value)} aria-expanded={exportOpen}>
+              <Download size={15} /> Export <ChevronDown size={13} />
+            </button>
+            {exportOpen && (
+              <div className="menu__panel" role="menu">
+                <button role="menuitem" onClick={() => void exportMermaid('copy')}>
+                  <Copy size={14} /> Copy as Mermaid
+                </button>
+                <button role="menuitem" onClick={() => void exportMermaid('download')}>
+                  <Download size={14} /> Download Mermaid (.mmd)
+                </button>
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    download(`${diagram.database}-schema.json`, JSON.stringify(diagram, null, 2), 'application/json');
+                    setExportOpen(false);
+                    notify('Downloaded schema JSON');
+                  }}
+                >
+                  <Download size={14} /> Download JSON
+                </button>
+              </div>
+            )}
+          </div>
+          <button className="tool icon-only" onClick={reload} disabled={reloading} title="Reload schema from Mantra">
+            {reloading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
+          </button>
+          <button
+            className="tool icon-only"
+            onClick={toggleTheme}
+            title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme (t)`}
+            aria-label="Toggle theme"
+          >
+            {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
         </div>
 
+        {diagram.tables.length === 0 ? (
+          <div className="center-state">
+            <Table2 size={28} />
+            <h1>No tables yet</h1>
+            <p>Create a table in Mantra, then use Reload to map it here.</p>
+          </div>
+        ) : (
+          <ReactFlow<DiagramNode, RelationshipEdgeType>
+            nodes={displayNodes}
+            edges={displayEdges}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            onNodesChange={onNodesChange}
+            onNodeClick={(_, node) => node.type === 'databaseTable' && setSelectedId(node.id)}
+            onNodeDoubleClick={(_, node) => node.type === 'databaseTable' && focusTable(node.id)}
+            onEdgeMouseEnter={(_, edge) => setHoveredEdge(edge.id)}
+            onEdgeMouseLeave={() => setHoveredEdge(null)}
+            onEdgeClick={(_, edge) => focusTable(edge.target)}
+            onPaneClick={() => {
+              setSelectedId(null);
+              setFocusRelated(false);
+              setExportOpen(false);
+            }}
+            nodesConnectable={false}
+            edgesReconnectable={false}
+            elementsSelectable={false}
+            minZoom={0.05}
+            maxZoom={2.5}
+            colorMode={theme}
+            proOptions={{ hideAttribution: true }}
+            onlyRenderVisibleElements={diagram.tables.length > 150}
+          >
+            <Background variant={BackgroundVariant.Dots} gap={24} size={1.2} className="canvas-dots" />
+            {diagram.tables.length > 10 && (
+              <MiniMap
+                pannable
+                zoomable
+                nodeColor={(node) =>
+                  node.type === 'schemaGroup'
+                    ? 'transparent'
+                    : ((node.data as TableNode['data']).color ?? '#888')
+                }
+                nodeStrokeWidth={0}
+                className="minimap"
+              />
+            )}
+            <Controls showInteractive={false} position="bottom-left" />
+          </ReactFlow>
+        )}
+
+        {layoutBusy && (
+          <div className="layout-busy">
+            <LoaderCircle className="spin" size={15} /> Arranging tables…
+          </div>
+        )}
+        {toast && (
+          <div className="toast" role="status">
+            <Check size={14} /> {toast}
+          </div>
+        )}
+
         {selectedTable && (
-          <aside className="inspector">
-            <button className="inspector__close" onClick={() => setSelectedTableId(null)} aria-label="Close inspector">
-              <X size={17} />
-            </button>
-            <span className="eyebrow">{selectedTable.schema} · {selectedTable.kind}</span>
-            <h2>{selectedTable.name}</h2>
-            <div className="inspector__stats">
-              <span><b>{selectedTable.columns.length}</b> columns</span>
-              <span><b>{selectedRelationships.length}</b> relations</span>
-              <span><b>~{selectedTable.estimated_rows.toLocaleString()}</b> rows</span>
-            </div>
-            <section>
-              <h3>Columns</h3>
-              <div className="inspector__columns">
-                {selectedTable.columns.map((column) => (
-                  <div key={column.name}>
-                    <strong>{column.name}</strong>
-                    <span>{column.data_type}{column.nullable ? ' · nullable' : ''}</span>
-                    {column.default && <code>{column.default}</code>}
-                    {column.comment && <p>{column.comment}</p>}
-                  </div>
-                ))}
-              </div>
-            </section>
-            <section>
-              <h3>Relationships</h3>
-              {selectedRelationships.length === 0 ? (
-                <p className="empty-copy">No declared foreign keys.</p>
-              ) : selectedRelationships.map((relationship) => (
-                <div className="relationship" key={relationship.name}>
-                  <b>{relationship.name}</b>
-                  <span>
-                    {relationship.source_schema}.{relationship.source_table}
-                    <em>{relationship.source_columns.join(', ')}</em>
-                  </span>
-                  <span className="relationship__arrow">→</span>
-                  <span>
-                    {relationship.target_schema}.{relationship.target_table}
-                    <em>{relationship.target_columns.join(', ')}</em>
-                  </span>
-                  <small>on delete {relationship.on_delete.toLocaleLowerCase()}</small>
-                </div>
-              ))}
-            </section>
-          </aside>
+          <TableInspector
+            table={selectedTable}
+            color={colors.get(selectedTable.schema) ?? '#888'}
+            relationships={diagram.relationships}
+            foreignKeyColumns={stats.get(selectedId!)?.foreignKeyColumns ?? new Set()}
+            onNavigate={(schema, table) => focusTable(relationId(schema, table))}
+            onClose={() => {
+              setSelectedId(null);
+              setFocusRelated(false);
+            }}
+            notify={notify}
+          />
         )}
       </main>
     </div>
   );
 }
 
+function TableInspector({
+  table,
+  color,
+  relationships,
+  foreignKeyColumns,
+  onNavigate,
+  onClose,
+  notify,
+}: {
+  table: DiagramTable;
+  color: string;
+  relationships: DiagramRelationship[];
+  foreignKeyColumns: Set<string>;
+  onNavigate: (schema: string, table: string) => void;
+  onClose: () => void;
+  notify: (message: string) => void;
+}) {
+  const references = relationships.filter(
+    (relationship) => relationship.source_schema === table.schema && relationship.source_table === table.name,
+  );
+  const referencedBy = relationships.filter(
+    (relationship) => relationship.target_schema === table.schema && relationship.target_table === table.name,
+  );
+  const qualified = `${quoteIdentifier(table.schema)}.${quoteIdentifier(table.name)}`;
+
+  return (
+    <aside className="inspector" style={{ '--schema': color } as React.CSSProperties} aria-label={`${table.name} details`}>
+      <header className="inspector__header">
+        <div>
+          <span className="eyebrow">
+            <span className="swatch" style={{ background: color }} /> {table.schema} · {table.kind}
+          </span>
+          <h2>{table.name}</h2>
+        </div>
+        <button className="icon-button" onClick={onClose} aria-label="Close details">
+          <X size={16} />
+        </button>
+      </header>
+      <div className="inspector__stats">
+        <span><b>{table.columns.length}</b> columns</span>
+        {table.kind.includes('table') && table.estimated_rows > 0 && (
+          <span><b>~{compactNumber(table.estimated_rows)}</b> rows</span>
+        )}
+        <span><b>{references.length}</b> refs out</span>
+        <span><b>{referencedBy.length}</b> refs in</span>
+      </div>
+      <div className="inspector__actions">
+        <button
+          className="tool"
+          onClick={async () =>
+            notify((await copyText(`SELECT * FROM ${qualified} LIMIT 100;`)) ? 'Copied SELECT' : 'Copy failed')
+          }
+        >
+          <Copy size={14} /> Copy SELECT
+        </button>
+        <button
+          className="tool"
+          onClick={async () => notify((await copyText(qualified)) ? 'Copied table name' : 'Copy failed')}
+        >
+          <Copy size={14} /> Copy name
+        </button>
+      </div>
+
+      <section>
+        <h3>Columns</h3>
+        <div className="inspector__columns">
+          {table.columns.map((column) => (
+            <div className="inspector-column" key={column.name}>
+              <div className="inspector-column__line">
+                <span className="inspector-column__icon">
+                  {column.primary_key ? (
+                    <KeyRound size={12} className="icon-pk" />
+                  ) : foreignKeyColumns.has(column.name) ? (
+                    <Link2 size={12} className="icon-fk" />
+                  ) : null}
+                </span>
+                <strong>{column.name}</strong>
+                <code title={column.data_type}>{shortType(column.data_type)}</code>
+              </div>
+              <div className="inspector-column__meta">
+                {column.primary_key && <span className="flag flag--pk">PK</span>}
+                {foreignKeyColumns.has(column.name) && <span className="flag flag--fk">FK</span>}
+                {column.unique && !column.primary_key && <span className="flag">UNIQUE</span>}
+                <span className={`flag ${column.nullable ? '' : 'flag--strong'}`}>
+                  {column.nullable ? 'NULL' : 'NOT NULL'}
+                </span>
+                {column.default && <code className="default" title={column.default}>= {column.default}</code>}
+              </div>
+              {column.comment && <p>{column.comment}</p>}
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <RelationshipList
+        title="References"
+        empty="This table has no foreign keys."
+        relationships={references}
+        direction="out"
+        onNavigate={onNavigate}
+      />
+      <RelationshipList
+        title="Referenced by"
+        empty="No tables reference this one."
+        relationships={referencedBy}
+        direction="in"
+        onNavigate={onNavigate}
+      />
+    </aside>
+  );
+}
+
+function RelationshipList({
+  title,
+  empty,
+  relationships,
+  direction,
+  onNavigate,
+}: {
+  title: string;
+  empty: string;
+  relationships: DiagramRelationship[];
+  direction: 'in' | 'out';
+  onNavigate: (schema: string, table: string) => void;
+}) {
+  return (
+    <section>
+      <h3>
+        {title} <span className="count">{relationships.length}</span>
+      </h3>
+      {relationships.length === 0 && <p className="empty-copy">{empty}</p>}
+      {relationships.map((relationship) => {
+        const otherSchema = direction === 'out' ? relationship.target_schema : relationship.source_schema;
+        const otherTable = direction === 'out' ? relationship.target_table : relationship.source_table;
+        const localColumns = direction === 'out' ? relationship.source_columns : relationship.target_columns;
+        const otherColumns = direction === 'out' ? relationship.target_columns : relationship.source_columns;
+        return (
+          <button
+            key={relationship.name}
+            className="relation-item"
+            onClick={() => onNavigate(otherSchema, otherTable)}
+            title={relationship.name}
+          >
+            <span className="relation-item__columns">{localColumns.join(', ')}</span>
+            {direction === 'out' ? <ArrowRight size={13} /> : <ArrowLeft size={13} />}
+            <span className="relation-item__target">
+              {otherSchema}.{otherTable}
+              <em>({otherColumns.join(', ')})</em>
+            </span>
+            <small>
+              {relationship.source_unique ? 'one-to-one' : 'many-to-one'}
+              {relationship.on_delete !== 'NO ACTION' && ` · on delete ${relationship.on_delete.toLowerCase()}`}
+            </small>
+          </button>
+        );
+      })}
+    </section>
+  );
+}
+
+function initialTheme(): Theme {
+  return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
+
 function Viewer() {
   const [diagram, setDiagram] = useState<SchemaDiagram | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [reloading, setReloading] = useState(false);
+  const [theme, setTheme] = useState<Theme>(initialTheme);
 
   useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  const load = useCallback(async () => {
     const base = window.location.pathname.replace(/\/$/, '');
-    fetch(`${base}/schema`, { cache: 'no-store' })
-      .then((response) => {
-        if (!response.ok) throw new Error(`Schema request failed (${response.status})`);
-        return response.json() as Promise<SchemaDiagram>;
-      })
-      .then(setDiagram)
-      .catch((reason: unknown) =>
-        setError(reason instanceof Error ? reason.message : 'Could not load schema metadata'),
+    const response = await fetch(`${base}/schema`, { cache: 'no-store' });
+    if (!response.ok) {
+      throw new Error(
+        response.status === 404
+          ? 'This viewer link has expired. Press Space d v in Mantra to open a new one.'
+          : `Schema request failed (${response.status})`,
       );
+    }
+    return (await response.json()) as SchemaDiagram;
   }, []);
 
+  useEffect(() => {
+    load()
+      .then(setDiagram)
+      .catch((reason: unknown) =>
+        setError(
+          reason instanceof TypeError
+            ? 'Mantra is no longer running. Start it again and press Space d v.'
+            : reason instanceof Error
+              ? reason.message
+              : 'Could not load schema metadata',
+        ),
+      );
+  }, [load]);
+
+  const reload = useCallback(() => {
+    setReloading(true);
+    load()
+      .then((next) => {
+        setDiagram(next);
+        setError(null);
+      })
+      .catch(() => setError('Mantra is no longer running. Start it again and press Space d v.'))
+      .finally(() => setReloading(false));
+  }, [load]);
+
+  const toggleTheme = useCallback(() => setTheme((current) => (current === 'dark' ? 'light' : 'dark')), []);
+
   if (error) {
-    return <div className="center-state center-state--error"><Database size={28} /><h1>Schema unavailable</h1><p>{error}</p></div>;
+    return (
+      <div className="center-state center-state--error">
+        <Database size={28} />
+        <h1>Schema unavailable</h1>
+        <p>{error}</p>
+      </div>
+    );
   }
   if (!diagram) {
-    return <div className="center-state"><LoaderCircle className="spin" size={28} /><h1>Mapping your database</h1><p>Reading tables, columns, keys, and relationships…</p></div>;
+    return (
+      <div className="center-state">
+        <LoaderCircle className="spin" size={28} />
+        <h1>Mapping your database</h1>
+        <p>Reading tables, columns, keys, and relationships…</p>
+      </div>
+    );
   }
-  return <SchemaCanvas diagram={diagram} />;
+  return (
+    <SchemaCanvas diagram={diagram} reload={reload} reloading={reloading} theme={theme} toggleTheme={toggleTheme} />
+  );
 }
 
 export function SchemaApp() {
-  return <ReactFlowProvider><Viewer /></ReactFlowProvider>;
+  return (
+    <ReactFlowProvider>
+      <Viewer />
+    </ReactFlowProvider>
+  );
 }
