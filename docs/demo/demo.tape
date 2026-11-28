@@ -7,11 +7,12 @@ Set Width 1400
 Set Height 800
 Set Padding 16
 Set Theme "Catppuccin Mocha"
-Set TypingSpeed 60ms
+Set TypingSpeed 55ms
 Set Framerate 24
 
+# A fresh HOME shows the first-run experience and keeps the recording out of real settings.
 Hide
-Type "export PS1='$ ' PATH=$PWD/target/release:$PATH && cd ${MANTRA_DEMO_WS:-/tmp} && clear"
+Type "export PS1='$ ' PATH=$PWD/target/release:$PATH HOME=$(mktemp -d) MANTRA_NO_BROWSER=1 && cd ${MANTRA_DEMO_WS:-/tmp} && clear"
 Enter
 Show
 
@@ -20,71 +21,67 @@ Sleep 400ms
 Enter
 Sleep 2s
 
-# Explorer: browse the database like a file tree
-Type "1"
-Sleep 600ms
-Down 2
-Sleep 400ms
+# First run: pick standard editing
+Sleep 1.2s
 Enter
-Sleep 800ms
+Sleep 1s
+
+# Explorer: open public.customers and preview its rows
+Ctrl+H
+Sleep 400ms
+Down 7
+Sleep 300ms
+Enter
+Sleep 400ms
 Down
-Sleep 500ms
-Down
-Sleep 500ms
-Down
+Enter
+Sleep 400ms
+Down 2
 Sleep 500ms
 Enter
 Sleep 2s
-Type "]"
-Sleep 1s
-Type "]"
-Sleep 1s
-Escape
-Sleep 600ms
 
-# Editor: write SQL with schema-aware completion
-Type "2"
-Sleep 400ms
-Type "dd"
+# Results: sort by country, then filter
+Right 3
 Sleep 300ms
-Type "i"
+Type "s"
+Sleep 1.2s
+Type "/usa"
+Sleep 1s
+Enter
+Sleep 1.5s
+Escape
+Sleep 500ms
+
+# A new query with schema-aware completion
+Ctrl+N
+Sleep 500ms
 Type "SELECT c.name, o.status, o.placed_at"
 Enter
 Type "FROM orders o"
 Enter
 Type "JOIN customers c ON c.id = o.cus"
-Sleep 800ms
+Sleep 700ms
 Tab
-Sleep 500ms
-Escape
-Type "o"
-Type "ORDER BY o.placed_at DESC;"
-Sleep 600ms
-Escape
 Sleep 400ms
+Type " ORDER BY o.placed_at DESC;"
+Sleep 600ms
 
-# Run the statement under the cursor
-Space
+# Run it from the command palette
+Ctrl+P
 Sleep 900ms
-Type "r"
-Sleep 2s
-
-# Navigate results
-Type "jjl"
-Sleep 600ms
-Type "jl"
-Sleep 1.5s
-
-# Fuzzy table finder
-Space
-Sleep 500ms
-Type "ft"
-Sleep 600ms
-Type "prod"
-Sleep 800ms
+Type "run st"
+Sleep 900ms
 Enter
 Sleep 2.5s
 
+# The palette finds every action, such as the schema diagram
+Ctrl+P
+Sleep 600ms
+Type "diagram"
+Sleep 1.2s
 Escape
-Type "q"
+Sleep 800ms
+Ctrl+C
+Ctrl+C
 Sleep 300ms
