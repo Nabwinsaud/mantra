@@ -151,7 +151,10 @@ pub enum DatabaseEvent {
         server: ServerInfo,
         cancel: Option<CancelHandle>,
     },
-    ConnectionFailed(String),
+    ConnectionFailed {
+        message: String,
+        needs_password: bool,
+    },
     /// The established connection ended (server restart, network or tunnel drop).
     ConnectionLost(String),
     QueryFinished(QueryResult),
@@ -169,10 +172,16 @@ pub enum DatabaseEvent {
 }
 
 enum DatabaseCommand {
-    Connect(String),
+    Connect {
+        url: String,
+        password: Option<String>,
+    },
     Execute(String),
     ExecuteTransaction(String),
-    InspectTable { schema: String, table: String },
+    InspectTable {
+        schema: String,
+        table: String,
+    },
     LoadSchemaDiagram,
 }
 
@@ -192,11 +201,18 @@ impl DatabaseService {
             let live_generation = Arc::new(AtomicU64::new(0));
             while let Some(command) = commands_rx.recv().await {
                 match command {
-                    DatabaseCommand::Connect(url) => {
+                    DatabaseCommand::Connect { url, password } => {
                         generation += 1;
                         live_generation.store(generation, Ordering::SeqCst);
                         client = None;
-                        match open_connection(&url, generation, &live_generation, &events_tx).await
+                        match open_connection(
+                            &url,
+                            password.as_deref(),
+                            generation,
+                            &live_generation,
+                            &events_tx,
+                        )
+                        .await
                         {
                             Ok((new_client, server, cancel_handle)) => {
                                 let database_name = new_client
@@ -222,7 +238,10 @@ impl DatabaseService {
                             }
                             Err(error) => {
                                 let _ = events_tx
-                                    .send(DatabaseEvent::ConnectionFailed(error.display()))
+                                    .send(DatabaseEvent::ConnectionFailed {
+                                        message: error.display(),
+                                        needs_password: error.needs_password,
+                                    })
                                     .await;
                             }
                         }
@@ -354,9 +373,13 @@ impl DatabaseService {
         )
     }
 
-    pub async fn connect(&self, url: String) -> Result<(), mpsc::error::SendError<()>> {
+    pub async fn connect(
+        &self,
+        url: String,
+        password: Option<String>,
+    ) -> Result<(), mpsc::error::SendError<()>> {
         self.commands
-            .send(DatabaseCommand::Connect(url))
+            .send(DatabaseCommand::Connect { url, password })
             .await
             .map_err(|_| mpsc::error::SendError(()))
     }
@@ -438,11 +461,15 @@ impl CancelHandle {
 
 async fn open_connection(
     url: &str,
+    password: Option<&str>,
     generation: u64,
     live_generation: &Arc<AtomicU64>,
     events: &mpsc::Sender<DatabaseEvent>,
 ) -> Result<(Client, ServerInfo, CancelHandle), ConnectError> {
-    let target = ConnectTarget::parse(url)?;
+    let mut target = ConnectTarget::parse(url)?;
+    if let Some(password) = password {
+        target.config.password(password);
+    }
     let tls = target.tls_config()?.map(Arc::new);
     let client = match &tls {
         Some(config) => {
@@ -1301,7 +1328,7 @@ mod tests {
         let (events, _rx) = mpsc::channel(8);
         let live = Arc::new(AtomicU64::new(1));
         let Err(error) =
-            open_connection("postgres://me:pw@127.0.0.1:1/app", 1, &live, &events).await
+            open_connection("postgres://me:pw@127.0.0.1:1/app", None, 1, &live, &events).await
         else {
             panic!("port 1 should refuse connections");
         };
@@ -1320,13 +1347,15 @@ mod tests {
         let url = std::env::var("MANTRA_TEST_TLS_URL").expect("TLS test URL");
         let (events, mut rx) = mpsc::channel(8);
         let live = Arc::new(AtomicU64::new(7));
-        let (victim, _, _) = open_connection(&url, 7, &live, &events).await.unwrap();
+        let (victim, _, _) = open_connection(&url, None, 7, &live, &events)
+            .await
+            .unwrap();
         let pid: i32 = victim
             .query_one("SELECT pg_backend_pid()", &[])
             .await
             .unwrap()
             .get(0);
-        let (admin, _, _) = open_connection(&url, 8, &Arc::new(AtomicU64::new(0)), &events)
+        let (admin, _, _) = open_connection(&url, None, 8, &Arc::new(AtomicU64::new(0)), &events)
             .await
             .unwrap();
         admin
@@ -1351,11 +1380,14 @@ mod tests {
         let url = std::env::var("MANTRA_TEST_DATABASE_URL").expect("test database URL");
         let (events, _rx) = mpsc::channel(8);
         let live = Arc::new(AtomicU64::new(1));
-        let (_, server, _) = open_connection(&url, 1, &live, &events).await.unwrap();
+        let (_, server, _) = open_connection(&url, None, 1, &live, &events)
+            .await
+            .unwrap();
         assert!(!server.encrypted);
         let separator = if url.contains('?') { '&' } else { '?' };
         let Err(error) = open_connection(
             &format!("{url}{separator}sslmode=require"),
+            None,
             1,
             &live,
             &events,
@@ -1413,7 +1445,7 @@ mod tests {
             ),
         ];
         for (url, expected) in cases {
-            let result = open_connection(&url, 1, &live, &events).await;
+            let result = open_connection(&url, None, 1, &live, &events).await;
             match (expected, result) {
                 (Ok(()), Ok((client, server, _))) => {
                     assert!(server.encrypted, "{url} should be encrypted");

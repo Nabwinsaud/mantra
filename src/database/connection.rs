@@ -288,6 +288,59 @@ impl ConnectTarget {
     }
 }
 
+/// The connection string with any password removed, safe to store and display.
+pub fn without_password(input: &str) -> String {
+    let input = input.trim();
+    if is_url(input) {
+        let Some((scheme, rest)) = input.split_once("://") else {
+            return input.to_owned();
+        };
+        let (authority_and_path, query) = match rest.split_once('?') {
+            Some((head, query)) => (head, Some(query)),
+            None => (rest, None),
+        };
+        let (authority, path) = match authority_and_path.split_once('/') {
+            Some((authority, path)) => (authority, Some(path)),
+            None => (authority_and_path, None),
+        };
+        let authority = match authority.rsplit_once('@') {
+            Some((userinfo, hosts)) => {
+                let user = userinfo.split_once(':').map_or(userinfo, |(user, _)| user);
+                format!("{user}@{hosts}")
+            }
+            None => authority.to_owned(),
+        };
+        let query = query.map(|query| {
+            query
+                .split('&')
+                .filter(|pair| !pair.starts_with("password="))
+                .collect::<Vec<_>>()
+                .join("&")
+        });
+        let mut out = format!("{scheme}://{authority}");
+        if let Some(path) = path {
+            out.push('/');
+            out.push_str(path);
+        }
+        if let Some(query) = query.filter(|query| !query.is_empty()) {
+            out.push('?');
+            out.push_str(&query);
+        }
+        out
+    } else {
+        tokenize_key_value(input)
+            .map(|pairs| {
+                pairs
+                    .into_iter()
+                    .filter(|(key, _)| key != "password")
+                    .map(|(key, raw)| format!("{key}={raw}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_else(|_| input.to_owned())
+    }
+}
+
 /// Builds a connection string from libpq environment variables when none is given:
 /// `DATABASE_URL`, then `PGHOST`/`PGPORT`/`PGUSER`/`PGPASSWORD`/`PGDATABASE`/`PGSSLMODE`/….
 pub fn connection_string_from_env() -> Option<String> {
@@ -643,6 +696,8 @@ impl ServerCertVerifier for IgnoreHostName {
 pub struct ConnectError {
     pub message: String,
     pub hint: Option<String>,
+    /// The server asked for a password that was missing or wrong; prompt for one.
+    pub needs_password: bool,
 }
 
 impl ConnectError {
@@ -650,6 +705,7 @@ impl ConnectError {
         Self {
             message: message.into(),
             hint: None,
+            needs_password: false,
         }
     }
 
@@ -689,12 +745,20 @@ impl ConnectError {
             return Self {
                 message: format!("{where_}: {message}"),
                 hint,
+                needs_password: code == "28P01",
             };
         }
 
         let summary = error.to_string();
         let detail = chain(error);
         let lower = detail.to_ascii_lowercase();
+        if lower.contains("password missing") {
+            return Self {
+                message: format!("{where_}: the server requires a password"),
+                hint: Some("Enter it when prompted, or add it to ~/.pgpass.".to_owned()),
+                needs_password: true,
+            };
+        }
         let (message, hint) = if summary.contains("TLS handshake") || lower.contains("certificate")
         {
             tls_failure(&lower, target)
@@ -742,7 +806,11 @@ impl ConnectError {
         } else {
             (format!("{where_}: {detail}"), None)
         };
-        Self { message, hint }
+        Self {
+            message,
+            hint,
+            needs_password: false,
+        }
     }
 
     pub fn display(&self) -> String {
@@ -868,6 +936,22 @@ mod tests {
                 .unwrap()
                 .tls_config()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn passwords_are_removed_before_storing_connections() {
+        assert_eq!(
+            without_password("postgres://me:s3cr%40t@db:5432/app?sslmode=require&password=x"),
+            "postgres://me@db:5432/app?sslmode=require"
+        );
+        assert_eq!(
+            without_password("postgresql://db/app"),
+            "postgresql://db/app"
+        );
+        assert_eq!(
+            without_password("host=db password='a b' dbname=app"),
+            "host=db dbname=app"
         );
     }
 

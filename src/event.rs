@@ -2,9 +2,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::{
     action::Action,
-    app::{Focus, Mode},
+    app::{Focus, Keymap, Mode},
 };
 
+#[cfg(test)]
 pub fn map_key_event(
     key: KeyEvent,
     sequence: &mut Option<char>,
@@ -12,6 +13,46 @@ pub fn map_key_event(
     focus: Focus,
     help_visible: bool,
     overlay_active: bool,
+) -> Option<Action> {
+    map_key(
+        key,
+        sequence,
+        mode,
+        focus,
+        help_visible,
+        overlay_active,
+        Keymap::Vim,
+    )
+}
+
+/// Standard-keymap shortcuts in the SQL editor, which is always in INSERT mode there.
+fn standard_editor_key(key: KeyEvent) -> Option<Action> {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc => Some(Action::DismissCompletion),
+        KeyCode::Char('z') if control => Some(Action::Undo),
+        KeyCode::Char('Z') if control => Some(Action::Redo),
+        KeyCode::Char('y') if control => Some(Action::Redo),
+        KeyCode::Char('w') if control => Some(Action::RequestCloseQueryTab),
+        KeyCode::Char('o') if control => Some(Action::OpenSavedQueryFinder),
+        KeyCode::Char('r') if control => Some(Action::OpenHistoryFinder),
+        KeyCode::Char('t') if control => Some(Action::OpenTableFinder),
+        KeyCode::Char('p') if control => Some(Action::OpenCommandPalette),
+        KeyCode::Char('n') if control => Some(Action::NewQueryTab),
+        KeyCode::Up => Some(Action::CompletionUpOrMoveUp),
+        KeyCode::Down => Some(Action::CompletionDownOrMoveDown),
+        _ => None,
+    }
+}
+
+pub fn map_key(
+    key: KeyEvent,
+    sequence: &mut Option<char>,
+    mode: Mode,
+    focus: Focus,
+    help_visible: bool,
+    overlay_active: bool,
+    keymap: Keymap,
 ) -> Option<Action> {
     if key.kind != KeyEventKind::Press {
         return None;
@@ -45,6 +86,9 @@ pub fn map_key_event(
             (modifiers, KeyCode::Char('p')) if modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(Action::OverlayPrevious)
             }
+            (modifiers, KeyCode::Char('d')) if modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(Action::OverlayDelete)
+            }
             (_, KeyCode::Down) => Some(Action::OverlayNext),
             (_, KeyCode::Up) => Some(Action::OverlayPrevious),
             (modifiers, KeyCode::Char(character))
@@ -66,6 +110,13 @@ pub fn map_key_event(
     if key.code == KeyCode::F(1) {
         *sequence = None;
         return Some(Action::ToggleHelp);
+    }
+    if keymap == Keymap::Standard
+        && focus == Focus::Editor
+        && let Some(action) = standard_editor_key(key)
+    {
+        *sequence = None;
+        return Some(action);
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         let shared = match key.code {
@@ -96,7 +147,7 @@ pub fn map_key_event(
     }
 
     if mode == Mode::Insert && key.code == KeyCode::Tab && key.modifiers.is_empty() {
-        return Some(Action::AcceptCompletion);
+        return Some(Action::AcceptCompletionOrIndent);
     }
 
     if mode == Mode::Insert && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -167,6 +218,7 @@ pub fn map_key_event(
             KeyCode::Char('2') => Some(Action::FocusEditor),
             KeyCode::Char('3') => Some(Action::FocusResults),
             KeyCode::Esc => Some(Action::CloseInspector),
+            KeyCode::Char(':') => Some(Action::OpenCommandPalette),
             KeyCode::Char('?') | KeyCode::F(1) => Some(Action::ToggleHelp),
             KeyCode::Char('q') => Some(Action::Quit),
             _ => None,
@@ -187,6 +239,8 @@ pub fn map_key_event(
             KeyCode::Up | KeyCode::Char('k') => Some(Action::MoveUp),
             KeyCode::Right | KeyCode::Char('l') => Some(Action::MoveRight),
             KeyCode::Enter => Some(Action::Activate),
+            KeyCode::Char('s') => Some(Action::InspectSelectedTable),
+            KeyCode::Char(':') => Some(Action::OpenCommandPalette),
             KeyCode::Char('1') => Some(Action::FocusExplorer),
             KeyCode::Char('2') => Some(Action::FocusEditor),
             KeyCode::Char('3') => Some(Action::FocusResults),
@@ -211,6 +265,15 @@ pub fn map_key_event(
             KeyCode::Esc => Some(Action::EnterNormalMode),
             KeyCode::Enter => Some(Action::AcceptCompletion),
             KeyCode::Backspace => Some(Action::Backspace),
+            KeyCode::Delete => Some(Action::DeleteCharacter),
+            KeyCode::Home => Some(Action::MoveLineStart),
+            KeyCode::End => Some(Action::MoveLineEnd),
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
+                Some(Action::MoveWordBackward)
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
+                Some(Action::MoveWordForward)
+            }
             KeyCode::Left => Some(Action::MoveLeft),
             KeyCode::Right => Some(Action::MoveRight),
             KeyCode::Up => Some(Action::MoveUp),
@@ -262,6 +325,7 @@ pub fn map_key_event(
             None
         }
         KeyCode::Char('i') => Some(Action::EnterInsertMode),
+        KeyCode::Char(':') => Some(Action::OpenCommandPalette),
         KeyCode::Char('v') => Some(Action::EnterVisualMode),
         KeyCode::Char('u') => Some(Action::Undo),
         KeyCode::Char('o') => Some(Action::OpenLineBelow),
@@ -329,6 +393,8 @@ fn map_leader_key(key: KeyEvent, sequence: &mut Option<char>) -> Option<Action> 
         (' ', KeyCode::Char('n')) => Some(Action::NewQueryTab),
         (' ', KeyCode::Char('e')) => Some(Action::ToggleExplorer),
         (' ', KeyCode::Char('c')) => Some(Action::Reconnect),
+        (' ', KeyCode::Char(' ')) => Some(Action::OpenCommandPalette),
+        (' ', KeyCode::Char('C')) => Some(Action::OpenConnections),
         (' ', KeyCode::Char('?')) => Some(Action::ToggleHelp),
         ('f', KeyCode::Char('f')) => Some(Action::OpenSavedQueryFinder),
         ('f', KeyCode::Char('h')) => Some(Action::OpenHistoryFinder),
@@ -354,6 +420,8 @@ mod tests {
                 (" R", Action::RunBufferTransaction),
                 (" e", Action::ToggleExplorer),
                 (" c", Action::Reconnect),
+                (" C", Action::OpenConnections),
+                ("  ", Action::OpenCommandPalette),
                 (" ft", Action::OpenTableFinder),
                 (" ff", Action::OpenSavedQueryFinder),
                 (" fh", Action::OpenHistoryFinder),
