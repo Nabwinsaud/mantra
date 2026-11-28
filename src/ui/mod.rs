@@ -126,6 +126,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.password_prompt.is_some() {
         draw_password_prompt(frame, app);
     }
+    if app.cell_viewer.is_some() {
+        draw_cell_viewer(frame, app);
+    }
     if app.help_visible {
         draw_help(frame, app);
     }
@@ -429,8 +432,17 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
         if result.columns.is_empty() {
             return String::new();
         }
+        let filtered = if app.result_filter.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  ·  {} of {} match",
+                result.rows.len(),
+                app.result_total_rows
+            )
+        };
         format!(
-            "  row {}/{}  col {}/{}",
+            "  row {}/{}  col {}/{}{filtered}",
             app.result_row.saturating_add(1).min(result.rows.len()),
             result.rows.len(),
             app.result_column
@@ -482,6 +494,43 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
             area,
         );
     } else if let Some(result) = &app.result {
+        // Reserve the last line for the filter prompt while filtering.
+        let filtering = app.result_filter_editing || !app.result_filter.is_empty();
+        let area = if filtering && area.height > 4 {
+            // The row below the shrunken results panel.
+            let filter_area = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            let mut spans = vec![
+                Span::styled(" / ", Style::default().fg(Color::Black).bg(Color::Yellow)),
+                Span::raw(format!(" {}", app.result_filter)),
+            ];
+            spans.push(Span::styled(
+                if app.result_filter_editing {
+                    "   Enter keep  •  Esc clear"
+                } else {
+                    "   / edit  •  Esc clear"
+                },
+                Style::default().fg(Color::DarkGray),
+            ));
+            frame.render_widget(Paragraph::new(Line::from(spans)), filter_area);
+            if app.result_filter_editing {
+                frame.set_cursor_position((
+                    filter_area.x + 4 + app.result_filter.chars().count() as u16,
+                    filter_area.y,
+                ));
+            }
+            Rect::new(area.x, area.y, area.width, area.height - 1)
+        } else {
+            area
+        };
+        if !result.columns.is_empty() && result.rows.is_empty() && app.result_total_rows > 0 {
+            frame.render_widget(
+                Paragraph::new(format!("No rows match “{}”", app.result_filter))
+                    .style(Style::default().fg(Color::DarkGray))
+                    .block(block.padding(Padding::uniform(1))),
+                area,
+            );
+            return;
+        }
         if result.columns.is_empty() || result.rows.is_empty() {
             let message = result
                 .command_status
@@ -528,7 +577,23 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
             std::iter::once(Cell::from("#")).chain(
                 result.columns[start_column..end_column]
                     .iter()
-                    .map(|value| Cell::from(value.as_str())),
+                    .enumerate()
+                    .map(|(offset, value)| {
+                        let arrow = match app.result_sort {
+                            Some((column, crate::results::SortDirection::Ascending))
+                                if column == start_column + offset =>
+                            {
+                                " ▲"
+                            }
+                            Some((column, crate::results::SortDirection::Descending))
+                                if column == start_column + offset =>
+                            {
+                                " ▼"
+                            }
+                            _ => "",
+                        };
+                        Cell::from(format!("{value}{arrow}"))
+                    }),
             ),
         )
         .style(
@@ -852,7 +917,10 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
                 result
                     .command_status
                     .clone()
-                    .unwrap_or_else(|| format!("{} rows", result.rows.len())),
+                    .unwrap_or_else(|| match result.rows.len() {
+                        1 => "1 row".to_owned(),
+                        count => format!("{count} rows"),
+                    }),
                 app.elapsed().unwrap_or_default().as_millis()
             )
         })
@@ -864,7 +932,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.inspector.is_some() && app.focus == Focus::Results {
         "[/] Sections  •  p Preview  •  yy Schema  •  ya AI prompt"
     } else if app.focus == Focus::Results {
-        "h/j/k/l Navigate  •  y/yy Copy  •  e Edit SQL  •  dd Delete SQL"
+        "Enter View  •  s Sort  •  / Filter  •  x Export  •  y/yy Copy  •  e/dd Edit"
     } else if app.focus == Focus::Explorer {
         "Enter Open / preview rows  •  s Structure  •  : Commands  •  ? Help"
     } else if app.keymap == crate::app::Keymap::Standard {
@@ -1489,6 +1557,43 @@ fn draw_list_picker(
         sections[2],
     );
     let _ = app;
+}
+
+fn draw_cell_viewer(frame: &mut Frame, app: &App) {
+    let Some(viewer) = &app.cell_viewer else {
+        return;
+    };
+    let area = centered_rect(76, 72, frame.area());
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .title(format!(" {} ", viewer.title))
+        .title_style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title_bottom(Line::styled(
+            " j/k scroll  •  y copy  •  Esc close ",
+            Style::default().fg(Color::LightBlue),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .padding(Padding::horizontal(1));
+    let style = if viewer.raw == crate::results::NULL {
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::ITALIC)
+    } else {
+        Style::default()
+    };
+    frame.render_widget(
+        Paragraph::new(viewer.value.as_str())
+            .style(style)
+            .wrap(Wrap { trim: false })
+            .scroll((viewer.scroll, 0))
+            .block(block),
+        area,
+    );
 }
 
 /// Shortens text to `width` characters, ending with an ellipsis when cut.

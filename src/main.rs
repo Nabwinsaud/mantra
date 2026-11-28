@@ -2,6 +2,7 @@ mod action;
 mod app;
 mod database;
 mod event;
+mod results;
 mod schema_viewer;
 mod sql;
 mod storage;
