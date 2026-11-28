@@ -168,6 +168,14 @@ fn connection_header(app: &App) -> Line<'static> {
             } else {
                 Span::styled("  UNENCRYPTED", Style::default().fg(Color::Yellow))
             });
+            if app.read_only {
+                spans.push(Span::styled(
+                    "  READ-ONLY",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
             if !server.local {
                 spans.push(Span::styled(
                     "  REMOTE",

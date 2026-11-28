@@ -157,6 +157,7 @@ pub enum DatabaseEvent {
     },
     /// The established connection ended (server restart, network or tunnel drop).
     ConnectionLost(String),
+    ReadOnlyChanged(bool),
     QueryFinished(QueryResult),
     TransactionFinished {
         elapsed: Duration,
@@ -175,7 +176,9 @@ enum DatabaseCommand {
     Connect {
         url: String,
         password: Option<String>,
+        read_only: bool,
     },
+    SetReadOnly(bool),
     Execute(String),
     ExecuteTransaction(String),
     InspectTable {
@@ -201,7 +204,21 @@ impl DatabaseService {
             let live_generation = Arc::new(AtomicU64::new(0));
             while let Some(command) = commands_rx.recv().await {
                 match command {
-                    DatabaseCommand::Connect { url, password } => {
+                    DatabaseCommand::SetReadOnly(read_only) => {
+                        let Some(active_client) = client.as_ref() else {
+                            continue;
+                        };
+                        let event = match set_read_only(active_client, read_only).await {
+                            Ok(()) => DatabaseEvent::ReadOnlyChanged(read_only),
+                            Err(error) => DatabaseEvent::QueryFailed(safe_error(&error)),
+                        };
+                        let _ = events_tx.send(event).await;
+                    }
+                    DatabaseCommand::Connect {
+                        url,
+                        password,
+                        read_only,
+                    } => {
                         generation += 1;
                         live_generation.store(generation, Ordering::SeqCst);
                         client = None;
@@ -215,6 +232,20 @@ impl DatabaseService {
                         .await
                         {
                             Ok((new_client, server, cancel_handle)) => {
+                                if read_only
+                                    && let Err(error) = set_read_only(&new_client, true).await
+                                {
+                                    let _ = events_tx
+                                        .send(DatabaseEvent::ConnectionFailed {
+                                            message: format!(
+                                                "Could not enable read-only mode: {}",
+                                                safe_error(&error)
+                                            ),
+                                            needs_password: false,
+                                        })
+                                        .await;
+                                    continue;
+                                }
                                 let database_name = new_client
                                     .query_one("SELECT current_database()", &[])
                                     .await
@@ -377,9 +408,21 @@ impl DatabaseService {
         &self,
         url: String,
         password: Option<String>,
+        read_only: bool,
     ) -> Result<(), mpsc::error::SendError<()>> {
         self.commands
-            .send(DatabaseCommand::Connect { url, password })
+            .send(DatabaseCommand::Connect {
+                url,
+                password,
+                read_only,
+            })
+            .await
+            .map_err(|_| mpsc::error::SendError(()))
+    }
+
+    pub async fn set_read_only(&self, read_only: bool) -> Result<(), mpsc::error::SendError<()>> {
+        self.commands
+            .send(DatabaseCommand::SetReadOnly(read_only))
             .await
             .map_err(|_| mpsc::error::SendError(()))
     }
@@ -905,6 +948,17 @@ fn type_name(row: &Row, index: usize) -> &str {
         .unwrap_or(Type::UNKNOWN.name())
 }
 
+/// Makes every new transaction read-only, so PostgreSQL itself rejects writes.
+async fn set_read_only(client: &Client, read_only: bool) -> Result<(), tokio_postgres::Error> {
+    client
+        .batch_execute(if read_only {
+            "SET default_transaction_read_only = on"
+        } else {
+            "SET default_transaction_read_only = off"
+        })
+        .await
+}
+
 fn safe_error(error: &tokio_postgres::Error) -> String {
     error.as_db_error().map_or_else(
         || {
@@ -920,6 +974,9 @@ fn safe_error(error: &tokio_postgres::Error) -> String {
             if let Some(detail) = db.detail() {
                 message.push_str(": ");
                 message.push_str(detail);
+            }
+            if db.code().code() == "25006" {
+                message.push_str(" — Read-only mode is on; turn it off from the command palette.");
             }
             message
         },
@@ -1401,6 +1458,40 @@ mod tests {
             "{}",
             error.display()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MANTRA_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn read_only_sessions_reject_writes_with_guidance() {
+        use super::{Arc, AtomicU64, mpsc, open_connection, safe_error, set_read_only};
+        let url = std::env::var("MANTRA_TEST_DATABASE_URL").expect("test database URL");
+        let (events, _rx) = mpsc::channel(8);
+        let (client, _, _) = open_connection(&url, None, 1, &Arc::new(AtomicU64::new(1)), &events)
+            .await
+            .unwrap();
+        set_read_only(&client, true).await.unwrap();
+        let error = client
+            .batch_execute("CREATE TEMP TABLE mantra_read_only (id int)")
+            .await
+            .unwrap_err();
+        assert!(
+            safe_error(&error).contains("Read-only mode is on"),
+            "{}",
+            safe_error(&error)
+        );
+        assert_eq!(
+            client
+                .query_one("SELECT 1", &[])
+                .await
+                .unwrap()
+                .get::<_, i32>(0),
+            1
+        );
+        set_read_only(&client, false).await.unwrap();
+        client
+            .batch_execute("CREATE TEMP TABLE mantra_read_only (id int)")
+            .await
+            .unwrap();
     }
 
     /// Run with `scripts/tls-test-server.sh` exports: every sslmode against a TLS-only server

@@ -19,18 +19,26 @@ use futures_util::StreamExt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if handle_info_flag(env::args().nth(1).as_deref()) {
+    if env::args()
+        .skip(1)
+        .any(|argument| handle_info_flag(Some(&argument)))
+    {
         return Ok(());
     }
     init_tracing();
-    let connection_url = env::args()
-        .nth(1)
+    let arguments = env::args().skip(1).collect::<Vec<_>>();
+    let read_only = arguments.iter().any(|argument| argument == "--read-only");
+    let connection_url = arguments
+        .iter()
+        .find(|argument| !argument.starts_with("--"))
+        .cloned()
         .or_else(database::connection::connection_string_from_env);
     let mut terminal = terminal::TerminalGuard::new(io::stdout())?;
     let (database, mut database_events) = database::DatabaseService::spawn();
     let project_root = env::current_dir()?;
     let storage = storage::Storage::open(&project_root)?;
     let mut app = App::with_storage(database, storage);
+    app.read_only = read_only;
     let mut rendered_mode = None;
 
     let connecting = connection_url.is_some();
@@ -96,12 +104,12 @@ fn handle_info_flag(argument: Option<&str>) -> bool {
         Some("-h" | "--help") => {
             println!(
                 "Mantra — a keyboard-first PostgreSQL terminal IDE\n\n\
-                 Usage: mantra [CONNECTION]\n\n\
+                 Usage: mantra [--read-only] [CONNECTION]\n\n\
                  CONNECTION is a URL (postgres://user@host:5432/db?sslmode=require) or\n\
                  libpq key=value pairs. Without it, DATABASE_URL or PGHOST/PGUSER/PGDATABASE/\n\
                  PGPASSWORD/PGSSLMODE are used. Passwords may come from ~/.pgpass.\n\
                  sslmode: disable, prefer (default), require, verify-ca, verify-full.\n\n\
-                 Options:\n  -h, --help     Print help\n  -V, --version  Print version"
+                 Options:\n  --read-only    Reject writes for this session (default_transaction_read_only)\n  -h, --help     Print help\n  -V, --version  Print version"
             );
             true
         }

@@ -13,6 +13,7 @@ pub enum Action {
     InspectSelectedTable,
     DismissCompletion,
     OverlayDelete,
+    ToggleReadOnly,
     SortResults,
     StartResultFilter,
     ViewResultCell,

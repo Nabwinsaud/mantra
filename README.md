@@ -124,7 +124,33 @@ Connections time out after 10 seconds unless `connect_timeout` is set. If a conn
 `Ctrl-C` cancels a running query; pressing it twice quits. Logs are written to
 `mantra.log` in the platform state directory (`MANTRA_LOG=debug` for more detail).
 
-## Initial keymap
+## First run
+
+The first time Mantra starts it asks how the SQL editor should work:
+
+- **Standard** — the editor is always ready for typing, with familiar shortcuts: `Ctrl-Enter`
+  run, `Ctrl-S` save, `Ctrl-Z` / `Ctrl-Y` undo and redo, `Ctrl-N` / `Ctrl-W` new and close tab,
+  `Ctrl-O` saved queries, `Ctrl-R` history, `Ctrl-T` find table, and `Ctrl-P` for commands.
+- **Vim** — NORMAL, INSERT, and VISUAL modes with Space as the leader key (the keymap below).
+
+Switch at any time from the command palette. Without a connection argument, Mantra then opens the
+connection picker: paste a URL, or pick one of your saved connections. Saved connections never
+store passwords; Mantra asks for a password when the server needs one (or reads `~/.pgpass`).
+
+## Everyday use
+
+- **Command palette** (`Ctrl-P` in the standard editor, `:` in vim NORMAL mode and in the other
+  panels, or `Space Space`): search every action and see its shortcut.
+- **Explorer**: `Enter` or a click on a table shows its first 100 rows in a reusable preview tab;
+  `s` opens its structure (columns, keys, constraints, indexes, storage).
+- **Results**: `Enter` shows the full cell (JSON pretty-printed), `s` sorts by the selected column,
+  `/` filters rows, `x` exports as CSV, TSV, JSON, or Markdown to the clipboard or a file.
+- **Safety**: `DROP`, `TRUNCATE`, `ALTER … DROP`, `DELETE`, and `UPDATE` without `WHERE` ask for
+  confirmation first. Start with `--read-only` (or toggle it from the palette) to have PostgreSQL
+  reject every write in the session; the header shows `READ-ONLY`, and `REMOTE` for non-local
+  servers.
+
+## Vim keymap
 
 - `i`: enter insert mode
 - `Esc`: return to normal mode
@@ -256,7 +282,7 @@ JSON/JSONB, boolean, numeric, text, enum, and bytea values.
 
 ## Table inspector
 
-Focus the Explorer, select a table, and press `Enter` (or click the table) to lazily load its
+Focus the Explorer, select a table, and press `s` (or use `Space f t`) to lazily load its
 PostgreSQL metadata. The inspector shows columns, native types, nullability, defaults, comments,
 keys, constraints, index definitions, estimated rows, and storage sizes without loading every
 table at startup.
