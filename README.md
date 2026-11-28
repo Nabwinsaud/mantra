@@ -7,6 +7,8 @@ The name is intentionally broader than a driver or a single screen. The product 
 repeatable PostgreSQL workflow that stays close to the keyboard while remaining usable with a
 mouse.
 
+![Mantra demo: browsing tables, inspecting a schema, writing SQL with completion, and navigating results](docs/demo.gif)
+
 ## Why this exists
 
 I wanted a PostgreSQL workspace that matched the way I already work in a terminal: an explorer on
