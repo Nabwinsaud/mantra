@@ -958,7 +958,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         .map_or_else(String::new, |message| format!(" │ {message}"));
     let mode = format!(" {} ", app.mode_label());
     let left = format!(" {connection}{details}{message}");
-    let used = mode.chars().count() + left.chars().count() + 2;
+    let used = mode.chars().count() + left.chars().count() + 4;
     // Narrow terminals drop the hint rather than running it into the status text.
     let hint = if used + hint.chars().count() <= area.width as usize {
         hint

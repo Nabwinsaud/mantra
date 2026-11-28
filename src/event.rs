@@ -25,6 +25,22 @@ pub fn map_key_event(
     )
 }
 
+/// Standard-keymap shortcuts that work from every panel.
+fn standard_global_key(key: KeyEvent) -> Option<Action> {
+    if !key.modifiers.contains(KeyModifiers::CONTROL) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('w') => Some(Action::RequestCloseQueryTab),
+        KeyCode::Char('o') => Some(Action::OpenSavedQueryFinder),
+        KeyCode::Char('r') => Some(Action::OpenHistoryFinder),
+        KeyCode::Char('t') => Some(Action::OpenTableFinder),
+        KeyCode::Char('p') => Some(Action::OpenCommandPalette),
+        KeyCode::Char('n') => Some(Action::NewQueryTab),
+        _ => None,
+    }
+}
+
 /// Standard-keymap shortcuts in the SQL editor, which is always in INSERT mode there.
 fn standard_editor_key(key: KeyEvent) -> Option<Action> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -33,15 +49,9 @@ fn standard_editor_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('z') if control => Some(Action::Undo),
         KeyCode::Char('Z') if control => Some(Action::Redo),
         KeyCode::Char('y') if control => Some(Action::Redo),
-        KeyCode::Char('w') if control => Some(Action::RequestCloseQueryTab),
-        KeyCode::Char('o') if control => Some(Action::OpenSavedQueryFinder),
-        KeyCode::Char('r') if control => Some(Action::OpenHistoryFinder),
-        KeyCode::Char('t') if control => Some(Action::OpenTableFinder),
-        KeyCode::Char('p') if control => Some(Action::OpenCommandPalette),
-        KeyCode::Char('n') if control => Some(Action::NewQueryTab),
         KeyCode::Up => Some(Action::CompletionUpOrMoveUp),
         KeyCode::Down => Some(Action::CompletionDownOrMoveDown),
-        _ => None,
+        _ => standard_global_key(key),
     }
 }
 
@@ -111,12 +121,16 @@ pub fn map_key(
         *sequence = None;
         return Some(Action::ToggleHelp);
     }
-    if keymap == Keymap::Standard
-        && focus == Focus::Editor
-        && let Some(action) = standard_editor_key(key)
-    {
-        *sequence = None;
-        return Some(action);
+    if keymap == Keymap::Standard {
+        let action = if focus == Focus::Editor {
+            standard_editor_key(key)
+        } else {
+            standard_global_key(key)
+        };
+        if action.is_some() {
+            *sequence = None;
+            return action;
+        }
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         let shared = match key.code {
@@ -415,6 +429,45 @@ fn map_leader_key(key: KeyEvent, sequence: &mut Option<char>) -> Option<Action> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_shortcuts_work_from_every_panel() {
+        for focus in [Focus::Explorer, Focus::Editor, Focus::Results] {
+            for (key, expected) in [
+                ('n', Action::NewQueryTab),
+                ('p', Action::OpenCommandPalette),
+                ('w', Action::RequestCloseQueryTab),
+                ('t', Action::OpenTableFinder),
+            ] {
+                assert_eq!(
+                    map_key(
+                        KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL),
+                        &mut None,
+                        Mode::Normal,
+                        focus,
+                        false,
+                        false,
+                        Keymap::Standard,
+                    ),
+                    Some(expected),
+                    "{focus:?} Ctrl-{key}"
+                );
+            }
+        }
+        // Undo stays with the editor so it never changes a buffer you cannot see.
+        assert_eq!(
+            map_key(
+                KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
+                &mut None,
+                Mode::Normal,
+                Focus::Results,
+                false,
+                false,
+                Keymap::Standard,
+            ),
+            None
+        );
+    }
 
     #[test]
     fn all_leader_commands_work_from_every_panel() {
