@@ -3,3 +3,4 @@
 *.log
 .env
 schema-viewer/node_modules
+.playwright-mcp

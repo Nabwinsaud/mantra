@@ -268,12 +268,22 @@ table at startup.
 
 ## Schema diagram
 
-Press `<leader>dv` (Space, `d`, `v`) to read the connected PostgreSQL database's tables, columns,
-primary keys, unique keys, and foreign-key relationships, then open an interactive ER diagram in
-your default browser. The viewer supports pan and zoom, automatic layered layout, schema filters,
-table/column search with `/`, relationship highlighting, a minimap for larger schemas, and a
-detailed table inspector.
+Press `<leader>dv` (Space, `d`, `v`) to open an interactive ER diagram of the connected database
+in your browser.
 
-The viewer binds to a random localhost port and uses an unguessable URL for the current Mantra
-process. Database credentials are never placed in the URL or sent to an external service. The
-frontend is embedded in the Mantra binary, so packaged installations do not require Node.js.
+- Tables are grouped by schema, laid out from referenced tables to referencing tables, and
+  relationships end on the exact column rows with crow's-foot cardinality.
+- Switch detail with `1` (all columns), `2` (key columns only), or `3` (table names only);
+  large schemas open in key-column mode.
+- Click a table for its columns, defaults, comments, and both directions of relationships; click
+  a relationship to jump to the related table. `r` (**Related only**) re-arranges just the
+  selected table and its neighbours.
+- Search tables, columns, and types with `/`; hide schemas from the sidebar.
+- Export a Mermaid ER diagram (renders on GitHub, GitLab, and Notion) or the raw JSON.
+- Light and dark themes follow your system; `t` toggles. **Reload** picks up schema changes after
+  pressing `<leader>dv` again.
+
+The viewer binds to a random localhost port behind an unguessable URL that lives as long as the
+Mantra process. Database credentials are never placed in the URL or sent to an external service.
+The frontend is embedded in the Mantra binary, so packaged installations do not require Node.js.
+Over SSH (or with `MANTRA_NO_BROWSER=1`) Mantra copies the URL instead of opening a browser.

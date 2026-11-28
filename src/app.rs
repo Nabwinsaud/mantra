@@ -227,6 +227,7 @@ pub struct App {
     cancel_handle: Option<CancelHandle>,
     last_connection_url: Option<String>,
     quit_armed: bool,
+    schema_viewer: Option<crate::schema_viewer::SchemaViewer>,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
     running_statement: Option<String>,
@@ -297,6 +298,7 @@ impl App {
             cancel_handle: None,
             last_connection_url: None,
             quit_armed: false,
+            schema_viewer: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             running_statement: None,
@@ -981,13 +983,24 @@ impl App {
             }
             DatabaseEvent::SchemaDiagramLoaded(diagram) => {
                 self.schema_diagram_loading = false;
-                match crate::schema_viewer::open(diagram) {
-                    Ok(launch) if launch.browser_opened => {
-                        self.status_message = Some("Opened schema diagram in your browser".into());
+                let viewer = match self.schema_viewer.take() {
+                    Some(viewer) => {
+                        viewer.update(diagram);
+                        Ok(viewer)
                     }
-                    Ok(launch) => {
-                        self.status_message =
-                            Some(format!("Schema diagram ready; open {}", launch.url));
+                    None => crate::schema_viewer::SchemaViewer::start(diagram),
+                };
+                match viewer {
+                    Ok(viewer) => {
+                        let launch = viewer.open();
+                        self.status_message = Some(if launch.browser_opened {
+                            format!("Schema diagram opened: {}", launch.url)
+                        } else if copy_to_clipboard(&launch.url).is_ok() {
+                            format!("Schema diagram URL copied: {}", launch.url)
+                        } else {
+                            format!("Schema diagram ready at {}", launch.url)
+                        });
+                        self.schema_viewer = Some(viewer);
                     }
                     Err(error) => {
                         self.status_message =
