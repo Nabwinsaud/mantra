@@ -5,6 +5,7 @@ set -eu
 PORT="${1:-5498}"
 NAME="mantra-tls-pg"
 DIR="${MANTRA_TLS_DIR:-$(mktemp -d)}"
+mkdir -p "$DIR"
 cd "$DIR"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Mantra Test CA" \
   -keyout ca.key -out ca.pem >/dev/null 2>&1
