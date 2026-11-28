@@ -1,7 +1,17 @@
+pub mod connection;
+
 use std::{
     collections::BTreeMap,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
+
+use connection::{ConnectError, ConnectTarget, chain};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 use futures_util::{TryStreamExt, pin_mut};
 use serde::Serialize;
@@ -12,7 +22,7 @@ use sqlparser::{
 };
 use tokio::sync::mpsc;
 use tokio_postgres::{
-    Client, Column, NoTls, Row,
+    CancelToken, Client, Column, NoTls, Row,
     types::{FromSql, Type},
 };
 
@@ -138,8 +148,12 @@ pub enum DatabaseEvent {
         completion_items: Vec<String>,
         relation_items: Vec<String>,
         catalog: DatabaseCatalog,
+        server: ServerInfo,
+        cancel: Option<CancelHandle>,
     },
     ConnectionFailed(String),
+    /// The established connection ended (server restart, network or tunnel drop).
+    ConnectionLost(String),
     QueryFinished(QueryResult),
     TransactionFinished {
         elapsed: Duration,
@@ -174,16 +188,17 @@ impl DatabaseService {
 
         tokio::spawn(async move {
             let mut client: Option<Client> = None;
+            let mut generation = 0_u64;
+            let live_generation = Arc::new(AtomicU64::new(0));
             while let Some(command) = commands_rx.recv().await {
                 match command {
                     DatabaseCommand::Connect(url) => {
-                        match tokio_postgres::connect(&url, NoTls).await {
-                            Ok((new_client, connection)) => {
-                                tokio::spawn(async move {
-                                    if let Err(error) = connection.await {
-                                        tracing::warn!(%error, "PostgreSQL connection ended");
-                                    }
-                                });
+                        generation += 1;
+                        live_generation.store(generation, Ordering::SeqCst);
+                        client = None;
+                        match open_connection(&url, generation, &live_generation, &events_tx).await
+                        {
+                            Ok((new_client, server, cancel_handle)) => {
                                 let database_name = new_client
                                     .query_one("SELECT current_database()", &[])
                                     .await
@@ -200,13 +215,14 @@ impl DatabaseService {
                                         completion_items,
                                         relation_items,
                                         catalog,
+                                        server,
+                                        cancel: Some(cancel_handle),
                                     })
                                     .await;
                             }
                             Err(error) => {
-                                client = None;
                                 let _ = events_tx
-                                    .send(DatabaseEvent::ConnectionFailed(safe_error(&error)))
+                                    .send(DatabaseEvent::ConnectionFailed(error.display()))
                                     .await;
                             }
                         }
@@ -376,6 +392,133 @@ impl DatabaseService {
             .await
             .map_err(|_| mpsc::error::SendError(()))
     }
+}
+
+/// Credential-free facts about the connected server, shown in the status line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub endpoint: String,
+    pub version: String,
+    pub encrypted: bool,
+    pub local: bool,
+}
+
+/// Cancels the running statement through PostgreSQL's out-of-band cancel protocol.
+#[derive(Clone)]
+pub struct CancelHandle {
+    token: CancelToken,
+    tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl std::fmt::Debug for CancelHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CancelHandle")
+    }
+}
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        let handle = self.clone();
+        tokio::spawn(async move {
+            let result = match handle.tls {
+                Some(config) => {
+                    handle
+                        .token
+                        .cancel_query(MakeRustlsConnect::new(config.as_ref().clone()))
+                        .await
+                }
+                None => handle.token.cancel_query(NoTls).await,
+            };
+            if let Err(error) = result {
+                tracing::warn!(error = %chain(&error), "query cancellation failed");
+            }
+        });
+    }
+}
+
+async fn open_connection(
+    url: &str,
+    generation: u64,
+    live_generation: &Arc<AtomicU64>,
+    events: &mpsc::Sender<DatabaseEvent>,
+) -> Result<(Client, ServerInfo, CancelHandle), ConnectError> {
+    let target = ConnectTarget::parse(url)?;
+    let tls = target.tls_config()?.map(Arc::new);
+    let client = match &tls {
+        Some(config) => {
+            let (client, connection) = target
+                .config
+                .connect(MakeRustlsConnect::new(config.as_ref().clone()))
+                .await
+                .map_err(|error| ConnectError::from_driver(&error, &target))?;
+            watch_connection(connection, generation, live_generation, events);
+            client
+        }
+        None => {
+            let (client, connection) = target
+                .config
+                .connect(NoTls)
+                .await
+                .map_err(|error| ConnectError::from_driver(&error, &target))?;
+            watch_connection(connection, generation, live_generation, events);
+            client
+        }
+    };
+    let version = client
+        .query_one("SHOW server_version", &[])
+        .await
+        .ok()
+        .and_then(|row| row.try_get::<_, String>(0).ok())
+        .map(|version| version.split_whitespace().next().unwrap_or("").to_owned())
+        .unwrap_or_default();
+    let encrypted = client
+        .query_opt(
+            "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+            &[],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.try_get::<_, bool>(0).ok())
+        .unwrap_or(false);
+    let server = ServerInfo {
+        endpoint: target.describe(),
+        version,
+        encrypted,
+        local: target.host_is_local(),
+    };
+    let cancel = CancelHandle {
+        token: client.cancel_token(),
+        tls,
+    };
+    Ok((client, server, cancel))
+}
+
+/// Drives the connection and reports when the current connection ends unexpectedly.
+fn watch_connection<F>(
+    connection: F,
+    generation: u64,
+    live_generation: &Arc<AtomicU64>,
+    events: &mpsc::Sender<DatabaseEvent>,
+) where
+    F: Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
+{
+    let live_generation = Arc::clone(live_generation);
+    let events = events.clone();
+    tokio::spawn(async move {
+        let result = connection.await;
+        if live_generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let reason = match result {
+            Ok(()) => "the server closed the connection".to_owned(),
+            Err(error) => error
+                .as_db_error()
+                .map_or_else(|| chain(&error), |db| db.message().to_owned()),
+        };
+        tracing::warn!(%reason, "PostgreSQL connection ended");
+        let _ = events.send(DatabaseEvent::ConnectionLost(reason)).await;
+    });
 }
 
 impl QueryResult {
@@ -737,7 +880,14 @@ fn type_name(row: &Row, index: usize) -> &str {
 
 fn safe_error(error: &tokio_postgres::Error) -> String {
     error.as_db_error().map_or_else(
-        || "PostgreSQL connection or protocol error".into(),
+        || {
+            let detail = chain(error);
+            if error.is_closed() {
+                format!("Connection lost ({detail}). Press Space c to reconnect.")
+            } else {
+                detail
+            }
+        },
         |db| {
             let mut message = db.message().to_owned();
             if let Some(detail) = db.detail() {
@@ -1144,6 +1294,143 @@ async fn inspect_table(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn refused_connections_explain_what_to_check() {
+        use super::{Arc, AtomicU64, mpsc, open_connection};
+        let (events, _rx) = mpsc::channel(8);
+        let live = Arc::new(AtomicU64::new(1));
+        let Err(error) =
+            open_connection("postgres://me:pw@127.0.0.1:1/app", 1, &live, &events).await
+        else {
+            panic!("port 1 should refuse connections");
+        };
+        let text = error.display();
+        assert!(
+            text.contains("127.0.0.1:1/app: connection refused"),
+            "{text}"
+        );
+        assert!(text.contains("Is PostgreSQL running"), "{text}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MANTRA_TEST_TLS_URL from scripts/tls-test-server.sh"]
+    async fn terminated_connections_are_reported_as_lost() {
+        use super::{Arc, AtomicU64, DatabaseEvent, mpsc, open_connection};
+        let url = std::env::var("MANTRA_TEST_TLS_URL").expect("TLS test URL");
+        let (events, mut rx) = mpsc::channel(8);
+        let live = Arc::new(AtomicU64::new(7));
+        let (victim, _, _) = open_connection(&url, 7, &live, &events).await.unwrap();
+        let pid: i32 = victim
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let (admin, _, _) = open_connection(&url, 8, &Arc::new(AtomicU64::new(0)), &events)
+            .await
+            .unwrap();
+        admin
+            .execute("SELECT pg_terminate_backend($1)", &[&pid])
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("lost event")
+            .expect("channel open");
+        assert!(
+            matches!(event, DatabaseEvent::ConnectionLost(_)),
+            "{event:?}"
+        );
+        assert!(victim.simple_query("SELECT 1").await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MANTRA_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn plaintext_servers_still_connect_with_the_default_prefer_mode() {
+        use super::{Arc, AtomicU64, mpsc, open_connection};
+        let url = std::env::var("MANTRA_TEST_DATABASE_URL").expect("test database URL");
+        let (events, _rx) = mpsc::channel(8);
+        let live = Arc::new(AtomicU64::new(1));
+        let (_, server, _) = open_connection(&url, 1, &live, &events).await.unwrap();
+        assert!(!server.encrypted);
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let Err(error) = open_connection(
+            &format!("{url}{separator}sslmode=require"),
+            1,
+            &live,
+            &events,
+        )
+        .await
+        else {
+            panic!("require must fail against a server without TLS");
+        };
+        assert!(
+            error.display().contains("does not support TLS"),
+            "{}",
+            error.display()
+        );
+    }
+
+    /// Run with `scripts/tls-test-server.sh` exports: every sslmode against a TLS-only server
+    /// whose certificate is signed by a private CA for `localhost` / `127.0.0.1`.
+    #[tokio::test]
+    #[ignore = "requires MANTRA_TEST_TLS_URL and MANTRA_TEST_TLS_CA from scripts/tls-test-server.sh"]
+    async fn tls_modes_against_a_tls_only_server() {
+        use super::{Arc, AtomicU64, mpsc, open_connection};
+        let base = std::env::var("MANTRA_TEST_TLS_URL").expect("TLS test URL");
+        let ca = std::env::var("MANTRA_TEST_TLS_CA").expect("TLS test CA");
+        let ip_base = base.replace("@localhost:", "@127.0.0.1:");
+        let (events, _rx) = mpsc::channel(8);
+        let live = Arc::new(AtomicU64::new(1));
+        let cases: Vec<(String, Result<(), &str>)> = vec![
+            (format!("{base}?sslmode=disable"), Err("requires TLS")),
+            (base.clone(), Ok(())),
+            (format!("{base}?sslmode=require"), Ok(())),
+            (
+                format!("{base}?sslmode=require&sslnegotiation=direct"),
+                Ok(()),
+            ),
+            (
+                format!("{base}?sslmode=verify-full"),
+                Err("not signed by a trusted CA"),
+            ),
+            (
+                format!("{base}?sslmode=verify-full&sslrootcert={ca}"),
+                Ok(()),
+            ),
+            (format!("{base}?sslmode=verify-ca&sslrootcert={ca}"), Ok(())),
+            (
+                format!("{base}?sslmode=verify-full&sslrootcert=/nonexistent/ca.pem"),
+                Err("could not read sslrootcert"),
+            ),
+            (
+                base.replace("mantra_tls@", "wrong@"),
+                Err("password is wrong"),
+            ),
+            (
+                format!("{ip_base}?sslmode=verify-full&sslrootcert={ca}"),
+                Ok(()),
+            ),
+        ];
+        for (url, expected) in cases {
+            let result = open_connection(&url, 1, &live, &events).await;
+            match (expected, result) {
+                (Ok(()), Ok((client, server, _))) => {
+                    assert!(server.encrypted, "{url} should be encrypted");
+                    client.simple_query("SELECT 1").await.unwrap();
+                }
+                (Err(fragment), Err(error)) => {
+                    let text = error.display();
+                    assert!(text.contains(fragment), "{url}: {text}");
+                    assert!(!text.contains("mantra_tls"), "password leaked: {text}");
+                }
+                (expected, Ok(_)) => panic!("{url}: expected {expected:?}, connected"),
+                (expected, Err(error)) => {
+                    panic!("{url}: expected {expected:?}, got {}", error.display())
+                }
+            }
+        }
+    }
     use super::{NoTls, decode_numeric, execute_query};
 
     #[tokio::test]

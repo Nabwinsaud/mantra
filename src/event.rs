@@ -18,7 +18,8 @@ pub fn map_key_event(
     }
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        return Some(Action::Quit);
+        *sequence = None;
+        return Some(Action::Interrupt);
     }
 
     if help_visible {
@@ -327,6 +328,7 @@ fn map_leader_key(key: KeyEvent, sequence: &mut Option<char>) -> Option<Action> 
         (' ', KeyCode::Char('R')) => Some(Action::RunBufferTransaction),
         (' ', KeyCode::Char('n')) => Some(Action::NewQueryTab),
         (' ', KeyCode::Char('e')) => Some(Action::ToggleExplorer),
+        (' ', KeyCode::Char('c')) => Some(Action::Reconnect),
         (' ', KeyCode::Char('?')) => Some(Action::ToggleHelp),
         ('f', KeyCode::Char('f')) => Some(Action::OpenSavedQueryFinder),
         ('f', KeyCode::Char('h')) => Some(Action::OpenHistoryFinder),
@@ -351,6 +353,7 @@ mod tests {
                 (" r", Action::RunQuery),
                 (" R", Action::RunBufferTransaction),
                 (" e", Action::ToggleExplorer),
+                (" c", Action::Reconnect),
                 (" ft", Action::OpenTableFinder),
                 (" ff", Action::OpenSavedQueryFinder),
                 (" fh", Action::OpenHistoryFinder),

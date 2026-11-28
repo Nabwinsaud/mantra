@@ -90,6 +90,40 @@ cargo run -- 'postgres://user:password@localhost/database'
 
 The connection URL is used only in memory and is never displayed or logged.
 
+## Connecting
+
+Mantra accepts a URL or libpq-style `key=value` pairs:
+
+```sh
+mantra 'postgres://me@db.example.com:5432/app?sslmode=verify-full'
+mantra 'host=db.tailnet.ts.net dbname=app user=me sslmode=require'
+```
+
+With no argument it uses `DATABASE_URL`, or the standard `PGHOST`, `PGPORT`, `PGUSER`,
+`PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, and `PGSSLKEY` variables.
+When the connection string has no password, Mantra looks it up in `~/.pgpass` (or `PGPASSFILE`),
+so passwords never need to appear in shell history.
+
+TLS follows libpq's `sslmode` semantics:
+
+| `sslmode` | Encrypted | Certificate checked |
+| --- | --- | --- |
+| `disable` | no | — |
+| `prefer` (default) | when the server supports it | no |
+| `require` | yes | no |
+| `verify-ca` | yes | chain only |
+| `verify-full` | yes | chain and host name |
+
+`verify-ca` and `verify-full` trust the system certificate store, `~/.postgresql/root.crt`, or the
+file given by `sslrootcert`. Client certificates use `sslcert` and `sslkey`. For proxies that
+terminate TLS before PostgreSQL (for example a Tailscale TLS-terminated TCP service), add
+`sslnegotiation=direct` (PostgreSQL 17+ protocol).
+
+Connections time out after 10 seconds unless `connect_timeout` is set. If a connection drops
+(server restart, VPN or tunnel interruption), the header turns red; press `Space c` to reconnect.
+`Ctrl-C` cancels a running query; pressing it twice quits. Logs are written to
+`mantra.log` in the platform state directory (`MANTRA_LOG=debug` for more detail).
+
 ## Initial keymap
 
 - `i`: enter insert mode
@@ -123,6 +157,8 @@ The connection URL is used only in memory and is never displayed or logged.
 - `<leader>ft`: fuzzy-find a table and open its inspector
 - `<leader>dv`: open the interactive database schema diagram in your browser
 - `<leader>e`: toggle the Explorer sidebar
+- `<leader>c`: reconnect using the last connection string
+- `Ctrl-C`: cancel the running query; press twice to quit
 - `<leader>fs`: save the current SQL as a new query instead of updating the opened one
 - `gt` / `gT`: move to the next / previous SQL buffer tab
 - `<leader>bn` / `<leader>bp`: move to the next / previous SQL buffer tab
@@ -228,7 +264,7 @@ table at startup.
 - `h/l` or `[/]`: switch inspector sections
 - `p`: preview the first 100 rows with a safely quoted generated query
 - `Esc`: close the inspector and return to the Explorer
-- `Ctrl-C` or `q` in normal mode: quit
+- `q` in normal mode, or `Ctrl-C` twice: quit
 
 ## Schema diagram
 

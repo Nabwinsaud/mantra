@@ -2,6 +2,8 @@
 pub enum Action {
     Noop,
     Quit,
+    Interrupt,
+    Reconnect,
     EnterInsertMode,
     EnterNormalMode,
     EnterVisualMode,
