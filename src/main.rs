@@ -13,7 +13,7 @@ use std::{env, io};
 use anyhow::Result;
 use app::App;
 use crossterm::event::{Event as CrosstermEvent, EventStream, MouseButton, MouseEventKind};
-use event::map_key_event;
+use event::map_key;
 use futures_util::StreamExt;
 
 #[tokio::main]
@@ -32,9 +32,11 @@ async fn main() -> Result<()> {
     let mut app = App::with_storage(database, storage);
     let mut rendered_mode = None;
 
+    let connecting = connection_url.is_some();
     if let Some(url) = connection_url {
         app.connect(url).await;
     }
+    app.start(connecting);
 
     let mut input = EventStream::new();
     while !app.should_quit {
@@ -49,18 +51,19 @@ async fn main() -> Result<()> {
                 match maybe_event {
                     Some(Ok(CrosstermEvent::Key(key))) => {
                         let overlay_active = app.overlay_active();
-                        if let Some(action) = map_key_event(
+                        if let Some(action) = map_key(
                             key,
                             &mut app.key_sequence,
                             app.mode,
                             app.focus,
                             app.help_visible,
                             overlay_active,
+                            app.keymap,
                         ) {
                             app.update(action).await;
                         }
                     }
-                    Some(Ok(CrosstermEvent::Paste(text))) if app.mode == app::Mode::Insert => {
+                    Some(Ok(CrosstermEvent::Paste(text))) => {
                         app.update(action::Action::Paste(text)).await;
                     }
                     Some(Ok(CrosstermEvent::Resize(_, _))) => {}

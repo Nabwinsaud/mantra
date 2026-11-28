@@ -15,6 +15,15 @@ pub struct SavedQuery {
     pub file_path: String,
 }
 
+/// A connection the user has used before. The connection string never contains a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedConnection {
+    pub id: i64,
+    pub name: String,
+    pub connection: String,
+    pub last_used_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
     pub id: i64,
@@ -89,6 +98,16 @@ impl Storage {
                  position INTEGER NOT NULL,
                  active INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (workspace, database_name, saved_query_id)
+             );
+             CREATE TABLE IF NOT EXISTS connections (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 connection TEXT NOT NULL UNIQUE,
+                 last_used_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+             );
+             CREATE TABLE IF NOT EXISTS settings (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
              );",
         )?;
         ensure_column(
@@ -114,6 +133,59 @@ impl Storage {
             queries_dir,
             workspace,
         })
+    }
+
+    /// Records a successful connection. Callers must strip the password first.
+    pub fn remember_connection(&self, name: &str, connection: &str) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO connections (name, connection) VALUES (?1, ?2)
+             ON CONFLICT(connection) DO UPDATE
+                 SET name = excluded.name, last_used_at = CURRENT_TIMESTAMP",
+            params![name, connection],
+        )?;
+        Ok(())
+    }
+
+    pub fn connections(&self) -> Result<Vec<SavedConnection>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, name, connection, last_used_at FROM connections
+             ORDER BY last_used_at DESC, id DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(SavedConnection {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                connection: row.get(2)?,
+                last_used_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn forget_connection(&self, id: i64) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM connections WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     pub fn save_query(
@@ -349,6 +421,37 @@ fn atomic_write(path: &Path, sql: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn connections_and_settings_round_trip() {
+        let storage = Storage::memory().unwrap();
+        storage
+            .remember_connection("db:5432/app", "postgres://me@db/app")
+            .unwrap();
+        storage
+            .remember_connection("local", "postgres://localhost/x")
+            .unwrap();
+        storage
+            .remember_connection("db:5432/app (renamed)", "postgres://me@db/app")
+            .unwrap();
+        let connections = storage.connections().unwrap();
+        assert_eq!(connections.len(), 2);
+        assert!(
+            connections
+                .iter()
+                .any(|c| c.name == "db:5432/app (renamed)")
+        );
+        storage.forget_connection(connections[0].id).unwrap();
+        assert_eq!(storage.connections().unwrap().len(), 1);
+
+        assert_eq!(storage.setting("editor.keymap").unwrap(), None);
+        storage.set_setting("editor.keymap", "vim").unwrap();
+        storage.set_setting("editor.keymap", "standard").unwrap();
+        assert_eq!(
+            storage.setting("editor.keymap").unwrap().as_deref(),
+            Some("standard")
+        );
+    }
+
     use super::*;
 
     #[test]

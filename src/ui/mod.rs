@@ -123,8 +123,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.confirmation_dialog.is_some() {
         draw_confirmation_dialog(frame, app);
     }
+    if app.password_prompt.is_some() {
+        draw_password_prompt(frame, app);
+    }
     if app.help_visible {
-        draw_help(frame);
+        draw_help(frame, app);
     }
 }
 
@@ -193,11 +196,8 @@ fn draw_explorer(frame: &mut Frame, area: Rect, app: &App) {
         ConnectionState::Disconnected if app.catalog.schemas.is_empty() => vec![
             Line::from(" Not connected"),
             Line::from(""),
-            Line::styled(
-                " Run: mantra postgres://user@host/db",
-                Style::default().fg(Color::DarkGray),
-            ),
-            Line::styled(" or set DATABASE_URL", Style::default().fg(Color::DarkGray)),
+            Line::styled(" Space C  connect", Style::default().fg(Color::DarkGray)),
+            Line::styled(" ?        help", Style::default().fg(Color::DarkGray)),
         ],
         ConnectionState::Connecting => vec![Line::from(" Connecting…")],
         ConnectionState::Connected | ConnectionState::Disconnected => app
@@ -253,7 +253,7 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &App) {
         panel_block(
             &format!(
                 "SQL  {}  Ln {cursor_line}, Col {cursor_column}",
-                app.mode.label()
+                app.mode_label()
             ),
             app.focus == Focus::Editor,
         ),
@@ -344,6 +344,25 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn query_tab_label(app: &App, index: usize, tab: &QueryTab) -> String {
+    let query = if index == app.active_query_tab {
+        app.query.as_str()
+    } else {
+        tab.query.as_str()
+    };
+    // An untouched table preview is named after its table and is not an unsaved change.
+    if let Some(preview) = tab
+        .preview_of
+        .as_deref()
+        .filter(|preview| *preview == query)
+    {
+        let table = preview
+            .lines()
+            .nth(1)
+            .and_then(|line| line.strip_prefix("FROM "))
+            .and_then(|from| from.rsplit_once('.'))
+            .map_or("preview", |(_, table)| table.trim_matches('"'));
+        return format!(" {table} · preview ");
+    }
     let name = tab
         .name
         .as_deref()
@@ -566,9 +585,13 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
         );
     } else {
         frame.render_widget(
-            Paragraph::new("No results yet  ·  Press Space then r to run SQL")
-                .style(Style::default().fg(Color::DarkGray))
-                .block(block),
+            Paragraph::new(if app.keymap == crate::app::Keymap::Standard {
+                "No results yet  ·  Press Ctrl-Enter to run SQL"
+            } else {
+                "No results yet  ·  Press Space then r to run SQL"
+            })
+            .style(Style::default().fg(Color::DarkGray))
+            .block(block),
             area,
         );
     }
@@ -753,13 +776,7 @@ fn draw_completion(frame: &mut Frame, editor_area: Rect, app: &App) {
     if app.mode != Mode::Insert || app.focus != Focus::Editor || app.help_visible {
         return;
     }
-    let candidates = crate::sql::completion::candidates(
-        &app.query,
-        app.cursor,
-        &app.completion_items,
-        &app.relation_items,
-        app.completion_forced,
-    );
+    let candidates = app.completion_candidates();
     if candidates.is_empty() {
         return;
     }
@@ -848,19 +865,30 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         "[/] Sections  •  p Preview  •  yy Schema  •  ya AI prompt"
     } else if app.focus == Focus::Results {
         "h/j/k/l Navigate  •  y/yy Copy  •  e Edit SQL  •  dd Delete SQL"
+    } else if app.focus == Focus::Explorer {
+        "Enter Open / preview rows  •  s Structure  •  : Commands  •  ? Help"
+    } else if app.keymap == crate::app::Keymap::Standard {
+        "Ctrl-Enter Run  •  Ctrl-P Commands  •  Ctrl-S Save  •  Ctrl-Z Undo  •  F1 Help"
     } else if app.mode == Mode::Insert {
         "Esc Normal  •  type to edit"
     } else if app.mode == Mode::Visual {
         "h/j/k/l Select  •  y Copy  •  d Delete  •  Esc Cancel"
     } else {
-        "1 Explorer  2 SQL  3 Results  •  u Undo  •  Ctrl-r Redo  •  Space ff/fh Find"
+        "i Insert  •  Space r Run  •  : Commands  •  u Undo  •  ? Help"
     };
     let message = app
         .status_message
         .as_deref()
         .map_or_else(String::new, |message| format!(" │ {message}"));
-    let mode = format!(" {} ", app.mode.label());
+    let mode = format!(" {} ", app.mode_label());
     let left = format!(" {connection}{details}{message}");
+    let used = mode.chars().count() + left.chars().count() + 2;
+    // Narrow terminals drop the hint rather than running it into the status text.
+    let hint = if used + hint.chars().count() <= area.width as usize {
+        hint
+    } else {
+        ""
+    };
     let gap = (area.width as usize)
         .saturating_sub(mode.chars().count() + left.chars().count() + hint.chars().count() + 1);
     frame.render_widget(
@@ -1147,6 +1175,10 @@ fn draw_finder(frame: &mut Frame, app: &App) {
         FinderKind::SavedQueries => " Saved queries · <leader>ff ",
         FinderKind::History => " Query history · <leader>fh ",
         FinderKind::Tables => " Tables · <leader>ft ",
+        FinderKind::Commands | FinderKind::Connections | FinderKind::EditingStyle => {
+            draw_list_picker(frame, app, finder, &matches);
+            return;
+        }
     };
     let area = centered_rect(82, 76, frame.area());
     frame.render_widget(Clear, area);
@@ -1237,6 +1269,9 @@ fn draw_finder(frame: &mut Frame, app: &App) {
             FinderItem::Table { schema, table } => {
                 format!(" Table inspector · {schema}.{table} ")
             }
+            FinderItem::Command(_) | FinderItem::Connection(_) | FinderItem::EditingStyle(_) => {
+                String::new()
+            }
         },
     );
     let preview = selected_item.map_or_else(Vec::new, |item| {
@@ -1281,104 +1316,347 @@ fn draw_finder(frame: &mut Frame, app: &App) {
     ));
 }
 
-fn draw_help(frame: &mut Frame) {
-    let area = centered_rect(68, 78, frame.area());
+/// Compact picker for commands, connections, and the first-run editing style choice.
+fn draw_list_picker(
+    frame: &mut Frame,
+    app: &App,
+    finder: &crate::app::FinderState,
+    matches: &[usize],
+) {
+    let (title, prompt, footer, width, height) = match finder.kind {
+        FinderKind::Commands => (
+            " Commands ",
+            "> ",
+            "Type to filter  •  ↑/↓ select  •  Enter run  •  Esc close",
+            70,
+            60,
+        ),
+        FinderKind::Connections => (
+            " Connect to PostgreSQL ",
+            "URL ",
+            "Enter connect  •  ↑/↓ saved  •  Ctrl-D forget  •  Esc close",
+            80,
+            60,
+        ),
+        _ => (
+            " Welcome to Mantra — choose how the SQL editor works ",
+            "",
+            "↑/↓ select  •  Enter choose  •  change later from the command palette",
+            74,
+            36,
+        ),
+    };
+    let area = centered_rect(width, height, frame.area());
     frame.render_widget(Clear, area);
-    let help = vec![
+    let block = Block::default()
+        .title(title)
+        .title_style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let has_input = finder.kind != FinderKind::EditingStyle;
+    let sections = Layout::vertical([
+        Constraint::Length(if has_input { 2 } else { 1 }),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    if has_input {
+        let shown = if finder.kind == FinderKind::Connections {
+            crate::database::connection::without_password(&finder.input)
+        } else {
+            finder.input.clone()
+        };
+        let masked_suffix = if shown.len() < finder.input.trim().len() {
+            " (password hidden)"
+        } else {
+            ""
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(prompt, Style::default().fg(Color::Cyan)),
+                Span::raw(shown.clone()),
+                Span::styled(masked_suffix, Style::default().fg(Color::DarkGray)),
+            ]))
+            .block(Block::default().borders(Borders::BOTTOM)),
+            sections[0],
+        );
+        frame.set_cursor_position((
+            sections[0]
+                .x
+                .saturating_add((prompt.len() + shown.chars().count()) as u16),
+            sections[0].y,
+        ));
+    }
+
+    let mut lines = Vec::new();
+    if finder.kind == FinderKind::Connections && finder.items.is_empty() && finder.input.is_empty()
+    {
+        let dim = Style::default().fg(Color::DarkGray);
+        lines.extend([
+            Line::from("No saved connections yet. Paste a connection string, for example:"),
+            Line::from(""),
+            Line::styled("  postgres://user@localhost:5432/app", dim),
+            Line::styled("  postgres://user@db.example.com/app?sslmode=require", dim),
+            Line::styled(
+                "  host=db.tailnet.ts.net dbname=app user=me sslmode=require",
+                dim,
+            ),
+            Line::from(""),
+            Line::from("Passwords are never saved: Mantra asks for them, or reads ~/.pgpass."),
+        ]);
+    } else if finder.kind == FinderKind::Connections
+        && crate::app::looks_like_connection_string(&finder.input)
+    {
+        lines.push(Line::styled(
+            "Press Enter to connect to this connection string",
+            Style::default().fg(Color::Green),
+        ));
+    } else {
+        let visible_rows = sections[1].height.max(1) as usize;
+        let start = finder
+            .selected
+            .saturating_sub(visible_rows.saturating_sub(1));
+        for (match_index, item_index) in matches.iter().enumerate().skip(start).take(visible_rows) {
+            let selected = match_index == finder.selected;
+            let style = if selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let line = match &finder.items[*item_index] {
+                FinderItem::Command(command) => {
+                    let width = sections[1].width as usize;
+                    let label_width = width.saturating_sub(command.keys.chars().count() + 3);
+                    Line::from(vec![
+                        Span::styled(
+                            format!(" {:<label_width$} ", truncate(command.label, label_width)),
+                            style,
+                        ),
+                        Span::styled(
+                            format!("{} ", command.keys),
+                            if selected {
+                                style
+                            } else {
+                                Style::default().fg(Color::DarkGray)
+                            },
+                        ),
+                    ])
+                }
+                FinderItem::Connection(connection) => Line::from(vec![
+                    Span::styled(format!(" {:<34}", truncate(&connection.name, 34)), style),
+                    Span::styled(
+                        format!(
+                            " {} ",
+                            truncate(
+                                &connection.connection,
+                                (sections[1].width as usize).saturating_sub(38)
+                            )
+                        ),
+                        if selected {
+                            style
+                        } else {
+                            Style::default().fg(Color::DarkGray)
+                        },
+                    ),
+                ]),
+                item => Line::styled(format!(" {}", item.label()), style),
+            };
+            lines.push(line);
+        }
+        if lines.is_empty() {
+            lines.push(Line::styled(
+                " No matches",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        sections[1],
+    );
+    frame.render_widget(
+        Paragraph::new(footer).style(Style::default().fg(Color::LightBlue)),
+        sections[2],
+    );
+    let _ = app;
+}
+
+/// Shortens text to `width` characters, ending with an ellipsis when cut.
+fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        text.to_owned()
+    } else if width == 0 {
+        String::new()
+    } else {
+        let mut short = text.chars().take(width - 1).collect::<String>();
+        short.push('…');
+        short
+    }
+}
+
+fn draw_password_prompt(frame: &mut Frame, app: &App) {
+    let Some(prompt) = &app.password_prompt else {
+        return;
+    };
+    let screen = frame.area();
+    let width = (screen.width * 7 / 10).clamp(40.min(screen.width), screen.width);
+    let height = 13.min(screen.height);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .title(" Password required ")
+        .title_style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let target = crate::database::connection::without_password(&prompt.connection);
+    let mut lines = vec![
+        Line::styled(target, Style::default().fg(Color::DarkGray)),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Password  ", Style::default().fg(Color::Cyan)),
+            Span::raw("•".repeat(prompt.input.chars().count())),
+        ]),
+        Line::from(""),
+    ];
+    if !prompt.message.is_empty() {
+        lines.push(Line::styled(
+            prompt.message.clone(),
+            Style::default().fg(Color::Red),
+        ));
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::styled(
+        "Enter connect  •  Esc cancel  •  never saved to disk",
+        Style::default().fg(Color::LightBlue),
+    ));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    frame.set_cursor_position((
+        inner
+            .x
+            .saturating_add(10 + prompt.input.chars().count() as u16),
+        inner.y + 2,
+    ));
+}
+
+fn draw_help(frame: &mut Frame, app: &App) {
+    let area = centered_rect(76, 86, frame.area());
+    frame.render_widget(Clear, area);
+    let heading = |text: &'static str| {
         Line::styled(
-            "GETTING STARTED",
+            text,
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
-        ),
-        Line::from("Mantra has NORMAL and INSERT modes, like Neovim."),
+        )
+    };
+    let standard = app.keymap == crate::app::Keymap::Standard;
+    let mut help = vec![heading("ESSENTIALS")];
+    help.extend(if standard {
+        vec![
+            Line::from("Standard editing: the SQL editor is always ready for typing."),
+            Line::from(""),
+            key_line(
+                "Ctrl-P · Space Space",
+                "Command palette: every action, searchable",
+            ),
+            key_line("Ctrl-Enter", "Run the statement under the cursor"),
+            key_line(
+                "Ctrl-Shift-Enter",
+                "Run the whole buffer in one transaction",
+            ),
+            key_line("Ctrl-C", "Cancel the running query · twice to quit"),
+            key_line("Ctrl-S", "Save the query"),
+            key_line("Ctrl-Z / Ctrl-Y", "Undo / redo"),
+            key_line("Ctrl-N / Ctrl-W", "New / close query tab"),
+            key_line(
+                "Ctrl-O / Ctrl-R / Ctrl-T",
+                "Saved queries / history / find table",
+            ),
+            key_line("Tab / Ctrl-Space", "Accept / show SQL completion"),
+            key_line("Esc", "Hide completion"),
+        ]
+    } else {
+        vec![
+            Line::from("Vim editing: NORMAL and INSERT modes, like Neovim."),
+            Line::from(""),
+            key_line(
+                ": · Space Space",
+                "Command palette: every action, searchable",
+            ),
+            key_line("i / Esc", "INSERT mode / back to NORMAL"),
+            key_line("Ctrl-Enter · Space r", "Run the statement under the cursor"),
+            key_line(
+                "Ctrl-Shift-Enter · Space R",
+                "Run the whole buffer in one transaction",
+            ),
+            key_line("Ctrl-C", "Cancel the running query · twice to quit"),
+            key_line("Ctrl-S · Space f s", "Save / save as"),
+            key_line("u / Ctrl-R", "Undo / redo"),
+            key_line("Space n · Space b d", "New / close query tab"),
+            key_line("gt / gT", "Next / previous query tab"),
+            key_line(
+                "Space f f / f h / f t",
+                "Saved queries / history / find table",
+            ),
+            key_line("v then y / d", "Select, then copy / delete"),
+            key_line("Tab / Ctrl-Space", "Accept / show SQL completion"),
+        ]
+    });
+    help.extend([
         Line::from(""),
-        key_line("i", "Enter INSERT mode and edit SQL"),
-        key_line("Esc", "Return to NORMAL mode / close this window"),
-        key_line("Ctrl-Enter / Space r", "Run statement under cursor"),
-        key_line(
-            "Ctrl-Shift-Enter / Space R",
-            "Run complete buffer in one transaction",
-        ),
-        key_line("Ctrl-s", "Save or update the current query"),
-        key_line(
-            "Ctrl-n / Space n",
-            "New SQL buffer (from NORMAL editor mode)",
-        ),
-        key_line("Space b d", "Close current tab after confirmation"),
-        key_line("Space b n / b p", "Next / previous SQL buffer tab"),
-        key_line("Space e", "Toggle the Explorer sidebar"),
-        key_line("Space f f", "Find saved queries for this database"),
-        key_line("Space f h", "Search query history"),
-        key_line("Space f t", "Fuzzy-find and inspect a table"),
-        key_line("Space d v", "Open interactive schema diagram in browser"),
-        key_line("Space f s", "Save current SQL as a new query"),
-        key_line("? / F1", "Open or close this cheat sheet"),
-        key_line("q", "Quit from NORMAL mode"),
-        key_line("Ctrl-C", "Cancel running query · twice to quit"),
-        key_line("Space c", "Reconnect"),
-        key_line("Ctrl-c", "Quit from anywhere"),
+        heading("CONNECTIONS"),
+        key_line("Space C", "Connect to a database (saved or pasted URL)"),
+        key_line("Space c", "Reconnect after a dropped connection"),
         Line::from(""),
-        Line::styled(
-            "MOVEMENT",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        key_line("h j k l", "Move left, down, up, right in NORMAL mode"),
-        key_line("v", "Enter VISUAL mode and select text with movement keys"),
-        key_line("y / d", "Copy / delete the VISUAL selection"),
-        key_line("o", "Open a new line below and enter INSERT mode"),
-        key_line("O", "Open a new line above and enter INSERT mode"),
-        key_line("dd", "Delete the current SQL line"),
-        key_line("x", "Delete character under cursor"),
-        key_line("a / A", "Append after cursor / at end of line"),
-        key_line("I", "Insert at first non-blank character"),
-        key_line("0 / ^ / $", "Line start / first non-blank / line end"),
-        key_line("w / b / e", "Next word / previous word / word end"),
-        key_line("gg / G", "First line / last line"),
-        key_line("gt / gT", "Next / previous SQL buffer tab"),
-        key_line("Arrow keys", "Move in either mode"),
-        key_line("Tab / S-Tab", "Cycle Explorer → SQL → Results panels"),
-        key_line("1 / 2 / 3", "Jump directly to Explorer / SQL / Results"),
-        key_line("Ctrl-h", "Focus the Explorer on the left"),
-        key_line("Ctrl-l", "Focus the SQL editor on the right"),
-        key_line("Ctrl-j", "Focus Results below"),
-        key_line("Ctrl-k", "Focus SQL above"),
+        heading("PANELS"),
         key_line(
-            "Mouse click",
-            "Focus any panel; click Explorer node to toggle",
+            "Tab / Shift-Tab · 1 2 3",
+            "Cycle panels / jump to Explorer, SQL, Results",
         ),
-        key_line("Enter", "Expand/collapse selected Explorer node"),
-        key_line("h j k l", "Move the selected cell in Results"),
-        key_line("Tab (INSERT)", "Accept highlighted SQL completion"),
-        key_line("Ctrl-Space", "Show context-aware SQL completion"),
-        key_line("Ctrl-n / Ctrl-p", "Select next / previous completion"),
+        key_line("Ctrl-h j k l", "Move focus left, down, up, right"),
+        key_line("Space e", "Show or hide the Explorer"),
         key_line(
-            "Enter (INSERT)",
-            "Accept completion, otherwise insert newline",
+            "Enter (Explorer)",
+            "Expand a node, or preview a table's rows",
         ),
-        key_line("Enter (NORMAL)", "Expand/collapse Explorer nodes"),
-        Line::from(""),
-        Line::styled(
-            "RUN YOUR FIRST QUERY",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Line::from("1. Press i and type or paste SQL"),
-        Line::from("2. Press Esc"),
-        Line::from("3. Press Ctrl-Enter (or Space, then r) to run the statement at cursor"),
+        key_line("s (Explorer)", "Table structure: columns, keys, indexes"),
+        key_line("h j k l (Results)", "Move the selected cell"),
+        key_line("y / yy (Results)", "Copy cell / row"),
+        key_line("e / dd (Results)", "Generate UPDATE / DELETE for the row"),
+        key_line("Space d v", "Interactive schema diagram in your browser"),
+        key_line("? · F1", "Open or close this help"),
         Line::from(""),
         Line::styled(
             "Press ? or Esc to close",
             Style::default().fg(Color::Yellow),
         ),
-    ];
+    ]);
     frame.render_widget(
         Paragraph::new(help).wrap(Wrap { trim: false }).block(
             Block::default()
-                .title(" MANTRA CHEAT SHEET ")
+                .title(" MANTRA HELP ")
                 .title_style(
                     Style::default()
                         .fg(Color::Yellow)

@@ -1,0 +1,272 @@
+//! Classifies SQL that can destroy data so it is confirmed before it runs.
+
+use sqlparser::{
+    ast::{AlterTableOperation, ObjectType, SetExpr, Statement, TableFactor, TableWithJoins},
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+    tokenizer::{Token, Tokenizer},
+};
+
+/// Why a statement needs confirmation, worst first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Risk {
+    pub title: &'static str,
+    pub reasons: Vec<String>,
+}
+
+impl Risk {
+    pub fn message(&self) -> String {
+        let mut lines = self.reasons.iter().take(4).cloned().collect::<Vec<_>>();
+        if self.reasons.len() > 4 {
+            lines.push(format!("…and {} more", self.reasons.len() - 4));
+        }
+        lines.join("\n")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Severity {
+    /// Removes or rewrites matching rows.
+    Write,
+    /// Affects every row, or removes structure.
+    Total,
+}
+
+/// Returns the reasons a statement or script needs confirmation, or `None` when it is safe to run.
+pub fn assess(sql: &str) -> Option<Risk> {
+    let mut findings = Vec::new();
+    match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+        Ok(statements) => {
+            for statement in &statements {
+                classify(statement, &mut findings);
+            }
+        }
+        Err(_) => fallback(sql, &mut findings),
+    }
+    let worst = findings.iter().map(|(severity, _)| *severity).max()?;
+    findings.sort_by_key(|finding| std::cmp::Reverse(finding.0));
+    Some(Risk {
+        title: match worst {
+            Severity::Total => "This SQL can permanently remove data",
+            Severity::Write => "This SQL deletes rows",
+        },
+        reasons: findings.into_iter().map(|(_, reason)| reason).collect(),
+    })
+}
+
+fn classify(statement: &Statement, findings: &mut Vec<(Severity, String)>) {
+    match statement {
+        Statement::Drop {
+            object_type, names, ..
+        } => {
+            let names = names
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            findings.push((
+                Severity::Total,
+                format!(
+                    "DROP {} {names} removes it and all of its data",
+                    object_label(object_type)
+                ),
+            ));
+        }
+        Statement::Truncate(truncate) => {
+            let names = truncate
+                .table_names
+                .iter()
+                .map(|target| target.name.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            findings.push((
+                Severity::Total,
+                format!("TRUNCATE {names} removes every row"),
+            ));
+        }
+        Statement::Delete(delete) => {
+            let tables = delete_targets(delete);
+            if delete.selection.is_none() && delete.using.is_none() {
+                findings.push((
+                    Severity::Total,
+                    format!("DELETE without WHERE removes every row from {tables}"),
+                ));
+            } else {
+                findings.push((
+                    Severity::Write,
+                    format!("DELETE removes matching rows from {tables}"),
+                ));
+            }
+        }
+        Statement::Update(update) if update.selection.is_none() && update.from.is_none() => {
+            findings.push((
+                Severity::Total,
+                format!(
+                    "UPDATE without WHERE changes every row in {}",
+                    table_name(&update.table)
+                ),
+            ));
+        }
+        Statement::AlterTable(alter) => {
+            for operation in &alter.operations {
+                let dropped = match operation {
+                    AlterTableOperation::DropColumn { column_names, .. } => Some(format!(
+                        "column {}",
+                        column_names
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                    AlterTableOperation::DropConstraint { name, .. } => {
+                        Some(format!("constraint {name}"))
+                    }
+                    _ => None,
+                };
+                if let Some(dropped) = dropped {
+                    findings.push((
+                        Severity::Total,
+                        format!("ALTER TABLE {} drops {dropped}", alter.name),
+                    ));
+                }
+            }
+        }
+        Statement::Query(query) => {
+            if let SetExpr::Delete(inner) | SetExpr::Update(inner) = query.body.as_ref() {
+                classify(inner, findings);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn delete_targets(delete: &sqlparser::ast::Delete) -> String {
+    let from = match &delete.from {
+        sqlparser::ast::FromTable::WithFromKeyword(tables)
+        | sqlparser::ast::FromTable::WithoutKeyword(tables) => tables,
+    };
+    let names = from.iter().map(table_name).collect::<Vec<_>>();
+    if names.is_empty() {
+        "the table".into()
+    } else {
+        names.join(", ")
+    }
+}
+
+fn table_name(table: &TableWithJoins) -> String {
+    match &table.relation {
+        TableFactor::Table { name, .. } => name.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn object_label(object_type: &ObjectType) -> String {
+    object_type.to_string()
+}
+
+/// When the parser does not understand the SQL, fall back to the leading keyword of each statement.
+fn fallback(sql: &str, findings: &mut Vec<(Severity, String)>) {
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+        return;
+    };
+    let mut statement_start = true;
+    for token in tokens {
+        match token {
+            Token::Whitespace(_) => {}
+            Token::SemiColon => statement_start = true,
+            Token::Word(word) if statement_start => {
+                statement_start = false;
+                let keyword = word.value.to_ascii_uppercase();
+                let severity = match keyword.as_str() {
+                    "DROP" | "TRUNCATE" => Some(Severity::Total),
+                    "DELETE" | "UPDATE" => Some(Severity::Write),
+                    _ => None,
+                };
+                if let Some(severity) = severity {
+                    findings.push((
+                        severity,
+                        format!("{keyword} statement (Mantra could not fully parse it)"),
+                    ));
+                }
+            }
+            _ => statement_start = false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reasons(sql: &str) -> Vec<String> {
+        assess(sql).map(|risk| risk.reasons).unwrap_or_default()
+    }
+
+    #[test]
+    fn harmless_statements_run_without_confirmation() {
+        for sql in [
+            "SELECT * FROM users",
+            "INSERT INTO users (name) VALUES ('a')",
+            "UPDATE users SET name = 'a' WHERE id = 1",
+            "CREATE TABLE t (id int)",
+            "ALTER TABLE t ADD COLUMN x int",
+            "-- DROP TABLE users\nSELECT 1",
+            "SELECT 'DROP TABLE users'",
+        ] {
+            assert_eq!(assess(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn destructive_statements_are_explained() {
+        assert_eq!(
+            reasons("drop table public.users, orders cascade"),
+            ["DROP TABLE public.users, orders removes it and all of its data"]
+        );
+        assert_eq!(
+            reasons("TRUNCATE audit_log"),
+            ["TRUNCATE audit_log removes every row"]
+        );
+        assert_eq!(
+            reasons("/* cleanup */ DELETE FROM sessions"),
+            ["DELETE without WHERE removes every row from sessions"]
+        );
+        assert_eq!(
+            reasons("DELETE FROM sessions WHERE expires_at < now()"),
+            ["DELETE removes matching rows from sessions"]
+        );
+        assert_eq!(
+            reasons("UPDATE users SET admin = true"),
+            ["UPDATE without WHERE changes every row in users"]
+        );
+        assert_eq!(
+            reasons("ALTER TABLE users DROP COLUMN email"),
+            ["ALTER TABLE users drops column email"]
+        );
+        assert_eq!(
+            reasons("WITH old AS (SELECT 1) DELETE FROM sessions"),
+            ["DELETE without WHERE removes every row from sessions"]
+        );
+    }
+
+    #[test]
+    fn scripts_list_the_worst_risk_first() {
+        let risk =
+            assess("DELETE FROM a WHERE id = 1; INSERT INTO b VALUES (1); DROP SCHEMA archive")
+                .unwrap();
+        assert_eq!(risk.title, "This SQL can permanently remove data");
+        assert_eq!(
+            risk.reasons[0],
+            "DROP SCHEMA archive removes it and all of its data"
+        );
+        assert_eq!(risk.reasons.len(), 2);
+    }
+
+    #[test]
+    fn unparsable_sql_falls_back_to_leading_keywords() {
+        assert_eq!(
+            reasons("DROP TABLE users CASCADE CONSTRAINTS PURGE nonsense ((("),
+            ["DROP statement (Mantra could not fully parse it)"]
+        );
+    }
+}

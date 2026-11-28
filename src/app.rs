@@ -12,7 +12,7 @@ use crate::{
         TableDetails,
     },
     sql::completion,
-    storage::{HistoryEntry, SavedQuery, Storage},
+    storage::{HistoryEntry, SavedConnection, SavedQuery, Storage},
 };
 use nucleo_matcher::{
     Config, Matcher,
@@ -87,11 +87,30 @@ pub struct ExplorerEntry {
     pub open: bool,
 }
 
+/// How the SQL editor takes input: type immediately, or vim-style modal editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keymap {
+    Standard,
+    Vim,
+}
+
+impl Keymap {
+    fn setting(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Vim => "vim",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinderKind {
     SavedQueries,
     History,
     Tables,
+    Commands,
+    Connections,
+    EditingStyle,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +118,24 @@ pub enum FinderItem {
     Saved(SavedQuery),
     History(HistoryEntry),
     Table { schema: String, table: String },
+    Command(PaletteCommand),
+    Connection(SavedConnection),
+    EditingStyle(Keymap),
+}
+
+/// A command palette entry.
+#[derive(Debug, Clone)]
+pub struct PaletteCommand {
+    pub label: &'static str,
+    pub keys: &'static str,
+    pub action: Action,
+}
+
+/// A masked prompt for a password the server asked for. Never stored.
+pub struct PasswordPrompt {
+    pub connection: String,
+    pub input: String,
+    pub message: String,
 }
 
 impl FinderItem {
@@ -106,7 +143,9 @@ impl FinderItem {
         match self {
             Self::Saved(query) => &query.sql,
             Self::History(entry) => &entry.sql,
-            Self::Table { .. } => "",
+            Self::Table { .. } | Self::Command(_) | Self::Connection(_) | Self::EditingStyle(_) => {
+                ""
+            }
         }
     }
 
@@ -125,6 +164,16 @@ impl FinderItem {
                 )
             }
             Self::Table { schema, table } => format!("{schema}.{table}"),
+            Self::Command(command) => format!("{:<46} {}", command.label, command.keys),
+            Self::Connection(connection) => {
+                format!("{:<32} {}", connection.name, connection.connection)
+            }
+            Self::EditingStyle(Keymap::Standard) => {
+                "Standard  type right away · Ctrl-Enter run · Ctrl-P commands".into()
+            }
+            Self::EditingStyle(Keymap::Vim) => {
+                "Vim       modal editing · i insert · Esc normal · Space leader".into()
+            }
         }
     }
 }
@@ -167,6 +216,8 @@ pub struct EditSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct QueryTab {
+    /// Set while the tab only shows a table preview; editing it makes the tab permanent.
+    pub preview_of: Option<String>,
     pub query: String,
     pub cursor: usize,
     pub saved_query_id: Option<i64>,
@@ -227,6 +278,10 @@ pub struct App {
     cancel_handle: Option<CancelHandle>,
     last_connection_url: Option<String>,
     quit_armed: bool,
+    pub keymap: Keymap,
+    pub password_prompt: Option<PasswordPrompt>,
+    last_password: Option<String>,
+    completion_hidden: Option<(usize, usize)>,
     schema_viewer: Option<crate::schema_viewer::SchemaViewer>,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
@@ -247,7 +302,11 @@ impl App {
 
     pub fn with_storage(database: DatabaseService, storage: Storage) -> Self {
         let query = "SELECT 1;".to_owned();
-        Self {
+        let keymap = match storage.setting("editor.keymap").ok().flatten().as_deref() {
+            Some("standard") => Keymap::Standard,
+            _ => Keymap::Vim,
+        };
+        let mut app = Self {
             mode: Mode::Normal,
             connection: ConnectionState::Disconnected,
             database_name: None,
@@ -284,6 +343,7 @@ impl App {
             saved_query_name: None,
             saved_query_snapshot: None,
             query_tabs: vec![QueryTab {
+                preview_of: None,
                 query,
                 cursor: 9,
                 saved_query_id: None,
@@ -298,6 +358,10 @@ impl App {
             cancel_handle: None,
             last_connection_url: None,
             quit_armed: false,
+            keymap: Keymap::Vim,
+            password_prompt: None,
+            last_password: None,
+            completion_hidden: None,
             schema_viewer: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -305,16 +369,86 @@ impl App {
             database,
             storage,
             restored_database: None,
+        };
+        app.keymap = keymap;
+        app.sync_keymap_mode();
+        app
+    }
+
+    /// First launch: ask for an editing style, then show the connection picker if needed.
+    pub fn start(&mut self, connecting: bool) {
+        let chosen = self
+            .storage
+            .setting("editor.keymap")
+            .ok()
+            .flatten()
+            .is_some();
+        if !chosen {
+            self.open_finder(FinderKind::EditingStyle);
+        } else if !connecting {
+            self.open_finder(FinderKind::Connections);
         }
     }
 
+    /// In the standard keymap the editor is always ready for typing.
+    fn sync_keymap_mode(&mut self) {
+        if self.keymap == Keymap::Standard
+            && self.focus == Focus::Editor
+            && self.mode != Mode::Insert
+        {
+            self.mode = Mode::Insert;
+            self.visual_anchor = None;
+        }
+    }
+
+    /// The mode badge: vim modes, or simply where input goes in the standard keymap.
+    pub fn mode_label(&self) -> &'static str {
+        match (self.keymap, self.focus) {
+            (Keymap::Vim, _) => self.mode.label(),
+            (Keymap::Standard, Focus::Editor) => "EDIT",
+            (Keymap::Standard, Focus::Explorer) => "BROWSE",
+            (Keymap::Standard, Focus::Results) => "RESULTS",
+        }
+    }
+
+    pub fn completion_candidates(&self) -> Vec<String> {
+        if self.completion_hidden == Some((self.cursor, self.query.len())) {
+            return Vec::new();
+        }
+        completion::candidates(
+            &self.query,
+            self.cursor,
+            &self.completion_items,
+            &self.relation_items,
+            self.completion_forced,
+        )
+    }
+
+    fn set_keymap(&mut self, keymap: Keymap) {
+        self.keymap = keymap;
+        let _ = self.storage.set_setting("editor.keymap", keymap.setting());
+        if keymap == Keymap::Vim && self.mode == Mode::Insert {
+            self.mode = Mode::Normal;
+        }
+        self.sync_keymap_mode();
+        self.status_message = Some(match keymap {
+            Keymap::Standard => "Standard editing: type right away · Ctrl-P for commands".into(),
+            Keymap::Vim => "Vim editing: i to insert, Esc for NORMAL · : for commands".into(),
+        });
+    }
+
     pub async fn connect(&mut self, url: String) {
+        self.connect_with_password(url, None).await;
+    }
+
+    async fn connect_with_password(&mut self, url: String, password: Option<String>) {
         self.connection = ConnectionState::Connecting;
         self.error = None;
         self.server = None;
         self.cancel_handle = None;
         self.last_connection_url = Some(url.clone());
-        if self.database.connect(url).await.is_err() {
+        self.last_password = password.clone();
+        if self.database.connect(url, password).await.is_err() {
             self.connection = ConnectionState::Disconnected;
             self.error = Some("database worker is unavailable".into());
         }
@@ -342,16 +476,36 @@ impl App {
                 }
             }
             Action::Reconnect => match self.last_connection_url.clone() {
-                Some(url) if self.connection != ConnectionState::Connecting => {
-                    self.connect(url).await;
+                Some(url) if self.connection == ConnectionState::Disconnected => {
+                    let password = self.last_password.clone();
+                    self.connect_with_password(url, password).await;
                     self.status_message = Some("Reconnecting…".into());
                 }
-                Some(_) => {}
-                None => {
-                    self.status_message =
-                        Some("No connection yet: start Mantra with a PostgreSQL URL".into());
-                }
+                _ => self.open_finder(FinderKind::Connections),
             },
+            Action::OpenConnections => self.open_finder(FinderKind::Connections),
+            Action::OpenCommandPalette => self.open_finder(FinderKind::Commands),
+            Action::ToggleKeymap => self.set_keymap(match self.keymap {
+                Keymap::Standard => Keymap::Vim,
+                Keymap::Vim => Keymap::Standard,
+            }),
+            Action::CancelQuery => match (&self.cancel_handle, self.query_running) {
+                (Some(cancel), true) => {
+                    cancel.cancel();
+                    self.status_message = Some("Cancelling the running query…".into());
+                }
+                _ => self.status_message = Some("No query is running".into()),
+            },
+            Action::InspectSelectedTable => {
+                if let Some((schema, table)) = self.selected_explorer_table() {
+                    self.inspect_table(schema, table).await;
+                }
+            }
+            Action::DismissCompletion => {
+                self.completion_forced = false;
+                self.completion_hidden = Some((self.cursor, self.query.len()));
+            }
+            Action::OverlayDelete => self.overlay_delete(),
             Action::EnterInsertMode => {
                 self.mode = Mode::Insert;
                 self.visual_anchor = None;
@@ -377,12 +531,10 @@ impl App {
                     self.error = Some("a query is already running".into());
                 } else if statement.is_empty() {
                     self.error = Some("no SQL statement under the cursor".into());
-                } else if is_destructive_sql(&statement) {
+                } else if let Some(risk) = crate::sql::risk::assess(&statement) {
                     self.confirmation_dialog = Some(ConfirmationDialogState {
-                        title: "Confirm destructive SQL".into(),
-                        message:
-                            "This statement can permanently delete data. Review it before running."
-                                .into(),
+                        title: risk.title.into(),
+                        message: risk.message(),
                         sql: statement,
                         kind: ConfirmationKind::ExecuteDestructiveSql,
                     });
@@ -404,11 +556,13 @@ impl App {
                             .into(),
                     );
                     self.focus = Focus::Results;
-                } else if contains_destructive_statement(&script) {
+                } else if let Some(risk) = crate::sql::risk::assess(&script) {
                     self.confirmation_dialog = Some(ConfirmationDialogState {
-                        title: "Confirm destructive transaction".into(),
-                        message: "The complete buffer will run atomically and commit destructive SQL only if every statement succeeds."
-                            .into(),
+                        title: risk.title.into(),
+                        message: format!(
+                            "{}\nThe buffer runs in one transaction and commits only if every statement succeeds.",
+                            risk.message()
+                        ),
                         sql: script,
                         kind: ConfirmationKind::ExecuteDestructiveTransaction,
                     });
@@ -428,14 +582,7 @@ impl App {
                         }
                         self.explorer_expanded = self.explorer_open.contains("database");
                     } else if let Some((schema, table)) = table_from_entry_id(&entry.id) {
-                        self.inspector_loading = true;
-                        self.inspector = None;
-                        self.inspector_section = InspectorSection::Columns;
-                        self.focus = Focus::Results;
-                        if self.database.inspect_table(schema, table).await.is_err() {
-                            self.inspector_loading = false;
-                            self.error = Some("database worker is unavailable".into());
-                        }
+                        self.preview_table(&schema, &table).await;
                     }
                 }
             }
@@ -617,6 +764,9 @@ impl App {
                 }
             }
             Action::OverlayCancel => {
+                if self.password_prompt.take().is_some() {
+                    self.status_message = Some("Connection cancelled".into());
+                }
                 self.finder = None;
                 self.save_dialog = None;
                 self.close_tab_dialog = None;
@@ -711,25 +861,12 @@ impl App {
                             self.explorer_open.insert(entry.id);
                         }
                     } else if let Some((schema, table)) = table_from_entry_id(&entry.id) {
-                        self.inspector_loading = true;
-                        self.inspector = None;
-                        self.inspector_section = InspectorSection::Columns;
-                        self.focus = Focus::Results;
-                        if self.database.inspect_table(schema, table).await.is_err() {
-                            self.inspector_loading = false;
-                            self.error = Some("database worker is unavailable".into());
-                        }
+                        self.preview_table(&schema, &table).await;
                     }
                 }
             }
             Action::AcceptCompletion => {
-                let candidates = completion::candidates(
-                    &self.query,
-                    self.cursor,
-                    &self.completion_items,
-                    &self.relation_items,
-                    self.completion_forced,
-                );
+                let candidates = self.completion_candidates();
                 let selected = self
                     .completion_index
                     .min(candidates.len().saturating_sub(1));
@@ -748,32 +885,41 @@ impl App {
                     self.cursor += 1;
                 }
             }
+            Action::AcceptCompletionOrIndent => {
+                if self.completion_candidates().is_empty() {
+                    self.record_edit();
+                    self.query.insert_str(self.cursor, "    ");
+                    self.cursor += 4;
+                } else {
+                    Box::pin(self.update(Action::AcceptCompletion)).await;
+                }
+            }
+            Action::CompletionUpOrMoveUp | Action::CompletionDownOrMoveDown => {
+                let up = action == Action::CompletionUpOrMoveUp;
+                if self.completion_candidates().is_empty() {
+                    Box::pin(self.update(if up { Action::MoveUp } else { Action::MoveDown })).await;
+                } else {
+                    Box::pin(self.update(if up {
+                        Action::PreviousCompletion
+                    } else {
+                        Action::NextCompletion
+                    }))
+                    .await;
+                }
+            }
             Action::TriggerCompletion => {
+                self.completion_hidden = None;
                 self.completion_forced = true;
                 self.completion_index = 0;
             }
             Action::NextCompletion => {
-                let count = completion::candidates(
-                    &self.query,
-                    self.cursor,
-                    &self.completion_items,
-                    &self.relation_items,
-                    self.completion_forced,
-                )
-                .len();
+                let count = self.completion_candidates().len();
                 if count > 0 {
                     self.completion_index = (self.completion_index + 1) % count;
                 }
             }
             Action::PreviousCompletion => {
-                let count = completion::candidates(
-                    &self.query,
-                    self.cursor,
-                    &self.completion_items,
-                    &self.relation_items,
-                    self.completion_forced,
-                )
-                .len();
+                let count = self.completion_candidates().len();
                 if count > 0 {
                     self.completion_index =
                         self.completion_index.checked_sub(1).unwrap_or(count - 1);
@@ -785,6 +931,12 @@ impl App {
                 self.cursor += character.len_utf8();
                 self.completion_index = 0;
             }
+            Action::Paste(text) if self.overlay_active() => {
+                for character in text.chars().filter(|character| !character.is_control()) {
+                    self.overlay_insert(character);
+                }
+            }
+            Action::Paste(_) if self.focus != Focus::Editor => {}
             Action::Paste(text) => {
                 if !text.is_empty() {
                     self.record_edit();
@@ -860,6 +1012,7 @@ impl App {
             self.completion_forced = false;
             self.key_sequence = None;
         }
+        self.sync_keymap_mode();
     }
 
     pub fn handle_database_event(&mut self, event: DatabaseEvent) {
@@ -873,6 +1026,12 @@ impl App {
                 cancel,
             } => {
                 self.connection = ConnectionState::Connected;
+                if let Some(url) = &self.last_connection_url {
+                    let _ = self.storage.remember_connection(
+                        &format!("{database_name} · {}", server.endpoint),
+                        &crate::database::connection::without_password(url),
+                    );
+                }
                 self.server = Some(server);
                 self.cancel_handle = cancel;
                 self.database_name = Some(database_name.clone());
@@ -885,10 +1044,25 @@ impl App {
                 self.error = None;
                 self.restore_query_tab_session(&database_name);
             }
-            DatabaseEvent::ConnectionFailed(message) => {
+            DatabaseEvent::ConnectionFailed {
+                message,
+                needs_password,
+            } => {
                 self.connection = ConnectionState::Disconnected;
                 self.database_name = None;
                 self.server = None;
+                if needs_password && let Some(connection) = self.last_connection_url.clone() {
+                    self.finder = None;
+                    self.password_prompt = Some(PasswordPrompt {
+                        connection,
+                        input: String::new(),
+                        message: if self.last_password.is_some() {
+                            message.clone()
+                        } else {
+                            String::new()
+                        },
+                    });
+                }
                 self.error = Some(message);
             }
             DatabaseEvent::ConnectionLost(reason) => {
@@ -1073,6 +1247,7 @@ impl App {
         let closed = self.query_tabs.remove(dialog.tab_index);
         if self.query_tabs.is_empty() {
             self.query_tabs.push(QueryTab {
+                preview_of: None,
                 query: String::new(),
                 cursor: 0,
                 saved_query_id: None,
@@ -1103,6 +1278,7 @@ impl App {
         self.sync_active_query_tab();
         let cursor = saved.sql.len();
         self.query_tabs.push(QueryTab {
+            preview_of: None,
             query: saved.sql.clone(),
             cursor,
             saved_query_id: Some(saved.id),
@@ -1131,6 +1307,7 @@ impl App {
         self.sync_active_query_tab();
         let cursor = query.len();
         self.query_tabs.push(QueryTab {
+            preview_of: None,
             query: query.clone(),
             cursor,
             saved_query_id: None,
@@ -1199,6 +1376,7 @@ impl App {
             } else {
                 let cursor = saved.sql.len();
                 self.query_tabs.push(QueryTab {
+                    preview_of: None,
                     query: saved.sql.clone(),
                     cursor,
                     saved_query_id: Some(saved.id),
@@ -1219,7 +1397,8 @@ impl App {
     }
 
     pub fn overlay_active(&self) -> bool {
-        self.finder.is_some()
+        self.password_prompt.is_some()
+            || self.finder.is_some()
             || self.save_dialog.is_some()
             || self.close_tab_dialog.is_some()
             || self.confirmation_dialog.is_some()
@@ -1316,6 +1495,38 @@ impl App {
     }
 
     fn open_finder(&mut self, kind: FinderKind) {
+        let global_items = match kind {
+            FinderKind::Commands => Some(Ok(palette_commands(self.keymap)
+                .into_iter()
+                .map(FinderItem::Command)
+                .collect())),
+            FinderKind::Connections => Some(
+                self.storage
+                    .connections()
+                    .map(|items| items.into_iter().map(FinderItem::Connection).collect()),
+            ),
+            FinderKind::EditingStyle => Some(Ok(vec![
+                FinderItem::EditingStyle(Keymap::Standard),
+                FinderItem::EditingStyle(Keymap::Vim),
+            ])),
+            _ => None,
+        };
+        if let Some(loaded) = global_items {
+            match loaded {
+                Ok(items) => {
+                    self.finder = Some(FinderState {
+                        kind,
+                        input: String::new(),
+                        selected: 0,
+                        items,
+                    });
+                }
+                Err(error) => {
+                    self.status_message = Some(format!("Could not open list: {error}"));
+                }
+            }
+            return;
+        }
         let Some(database_name) = self.database_name.as_deref() else {
             self.status_message = Some("Connect to a database first".into());
             return;
@@ -1329,6 +1540,9 @@ impl App {
                 .storage
                 .history(database_name, 1_000)
                 .map(|items| items.into_iter().map(FinderItem::History).collect()),
+            FinderKind::Commands | FinderKind::Connections | FinderKind::EditingStyle => {
+                unreachable!("handled above")
+            }
             FinderKind::Tables => Ok::<Vec<_>, anyhow::Error>(
                 self.catalog
                     .schemas
@@ -1356,6 +1570,10 @@ impl App {
     }
 
     fn overlay_insert(&mut self, character: char) {
+        if let Some(prompt) = &mut self.password_prompt {
+            prompt.input.push(character);
+            return;
+        }
         if self.close_tab_dialog.is_some() {
             match character.to_ascii_lowercase() {
                 'y' => self.confirm_close_query_tab(),
@@ -1371,6 +1589,10 @@ impl App {
     }
 
     fn overlay_backspace(&mut self) {
+        if let Some(prompt) = &mut self.password_prompt {
+            prompt.input.pop();
+            return;
+        }
         if let Some(dialog) = &mut self.save_dialog {
             dialog.input.pop();
         } else if let Some(finder) = &mut self.finder {
@@ -1394,6 +1616,20 @@ impl App {
     }
 
     async fn overlay_accept(&mut self) {
+        if let Some(prompt) = self.password_prompt.take() {
+            self.connect_with_password(prompt.connection, Some(prompt.input))
+                .await;
+            return;
+        }
+        if let Some(finder) = &self.finder
+            && finder.kind == FinderKind::Connections
+            && looks_like_connection_string(&finder.input)
+        {
+            let input = finder.input.trim().to_owned();
+            self.finder = None;
+            self.connect(input).await;
+            return;
+        }
         if self.close_tab_dialog.is_some() {
             self.close_tab_dialog = None;
             return;
@@ -1442,17 +1678,97 @@ impl App {
                     self.status_message = Some("Opened history in a new scratch tab".into());
                 }
             }
-            FinderItem::Table { schema, table } => {
-                self.inspector_loading = true;
-                self.inspector = None;
-                self.inspector_section = InspectorSection::Columns;
-                self.focus = Focus::Results;
-                if self.database.inspect_table(schema, table).await.is_err() {
-                    self.inspector_loading = false;
-                    self.error = Some("database worker is unavailable".into());
+            FinderItem::Table { schema, table } => self.inspect_table(schema, table).await,
+            FinderItem::Command(command) => Box::pin(self.update(command.action)).await,
+            FinderItem::Connection(connection) => self.connect(connection.connection).await,
+            FinderItem::EditingStyle(keymap) => {
+                self.set_keymap(keymap);
+                if self.connection == ConnectionState::Disconnected
+                    && self.last_connection_url.is_none()
+                {
+                    self.open_finder(FinderKind::Connections);
                 }
             }
         }
+    }
+
+    fn overlay_delete(&mut self) {
+        let matches = self.finder_matches();
+        let Some(finder) = &self.finder else {
+            return;
+        };
+        if finder.kind != FinderKind::Connections {
+            return;
+        }
+        let Some(FinderItem::Connection(connection)) = matches
+            .get(finder.selected)
+            .and_then(|index| finder.items.get(*index))
+            .cloned()
+        else {
+            return;
+        };
+        if self.storage.forget_connection(connection.id).is_ok() {
+            self.status_message = Some(format!("Removed saved connection {}", connection.name));
+            self.open_finder(FinderKind::Connections);
+        }
+    }
+
+    fn selected_explorer_table(&self) -> Option<(String, String)> {
+        self.explorer_entries()
+            .get(self.explorer_selection)
+            .and_then(|entry| table_from_entry_id(&entry.id))
+    }
+
+    async fn inspect_table(&mut self, schema: String, table: String) {
+        self.inspector_loading = true;
+        self.inspector = None;
+        self.inspector_section = InspectorSection::Columns;
+        self.focus = Focus::Results;
+        if self.database.inspect_table(schema, table).await.is_err() {
+            self.inspector_loading = false;
+            self.error = Some("database worker is unavailable".into());
+        }
+    }
+
+    /// Shows a table's first rows in a reusable preview tab, like opening a file in an editor.
+    async fn preview_table(&mut self, schema: &str, table: &str) {
+        if self.connection != ConnectionState::Connected {
+            self.status_message = Some("Connect to PostgreSQL before previewing a table".into());
+            return;
+        }
+        if self.query_running {
+            self.status_message = Some("A query is already running; wait before previewing".into());
+            return;
+        }
+        let query = format!(
+            "SELECT *\nFROM {}.{}\nLIMIT 100;",
+            quote_identifier(schema),
+            quote_identifier(table)
+        );
+        self.inspector = None;
+        self.inspector_loading = false;
+        self.sync_active_query_tab();
+        let reusable = self
+            .query_tabs
+            .iter()
+            .position(|tab| tab.preview_of.as_deref() == Some(tab.query.as_str()));
+        match reusable {
+            Some(index) => {
+                self.activate_query_tab(index);
+                self.query = query.clone();
+                self.cursor = 0;
+                self.query_tabs[index].preview_of = Some(query.clone());
+            }
+            None => {
+                self.open_scratch_tab(query.clone());
+                let index = self.active_query_tab;
+                self.query_tabs[index].preview_of = Some(query.clone());
+            }
+        }
+        self.sync_active_query_tab();
+        self.error = None;
+        self.execute_statement(query).await;
+        self.focus = Focus::Results;
     }
 
     pub fn explorer_entries(&self) -> Vec<ExplorerEntry> {
@@ -1975,6 +2291,94 @@ fn primary_key_predicate(
         .map(|predicates| predicates.join(" AND "))
 }
 
+pub fn looks_like_connection_string(input: &str) -> bool {
+    let input = input.trim();
+    input.starts_with("postgres://") || input.starts_with("postgresql://") || input.contains('=')
+}
+
+/// Every command, with the shortcut shown for the active keymap.
+fn palette_commands(keymap: Keymap) -> Vec<PaletteCommand> {
+    let vim = keymap == Keymap::Vim;
+    let pick =
+        |standard: &'static str, vim_keys: &'static str| if vim { vim_keys } else { standard };
+    let command = |label, keys, action| PaletteCommand {
+        label,
+        keys,
+        action,
+    };
+    vec![
+        command(
+            "Run statement under cursor",
+            "Ctrl-Enter · Space r",
+            Action::RunQuery,
+        ),
+        command(
+            "Run whole buffer in one transaction",
+            "Ctrl-Shift-Enter · Space R",
+            Action::RunBufferTransaction,
+        ),
+        command("Cancel running query", "Ctrl-C", Action::CancelQuery),
+        command("Connect to a database…", "Space C", Action::OpenConnections),
+        command("Reconnect", "Space c", Action::Reconnect),
+        command(
+            "New query tab",
+            pick("Ctrl-N", "Ctrl-N · Space n"),
+            Action::NewQueryTab,
+        ),
+        command(
+            "Close query tab",
+            pick("Ctrl-W", "Space b d"),
+            Action::RequestCloseQueryTab,
+        ),
+        command(
+            "Next query tab",
+            pick("Space b n", "gt · Space b n"),
+            Action::NextQueryTab,
+        ),
+        command(
+            "Previous query tab",
+            pick("Space b p", "gT · Space b p"),
+            Action::PreviousQueryTab,
+        ),
+        command("Save query", "Ctrl-S", Action::SaveQuery),
+        command("Save query as…", "Space f s", Action::SaveQueryAs),
+        command(
+            "Open saved query…",
+            pick("Ctrl-O", "Space f f"),
+            Action::OpenSavedQueryFinder,
+        ),
+        command(
+            "Search query history…",
+            pick("Ctrl-R", "Space f h"),
+            Action::OpenHistoryFinder,
+        ),
+        command(
+            "Find table…",
+            pick("Ctrl-T", "Space f t"),
+            Action::OpenTableFinder,
+        ),
+        command(
+            "Open schema diagram in browser",
+            "Space d v",
+            Action::OpenSchemaDiagram,
+        ),
+        command("Toggle explorer", "Space e", Action::ToggleExplorer),
+        command("Undo", pick("Ctrl-Z", "u"), Action::Undo),
+        command("Redo", pick("Ctrl-Y", "Ctrl-R"), Action::Redo),
+        command(
+            if vim {
+                "Switch to standard editing (type right away)"
+            } else {
+                "Switch to vim editing (modal)"
+            },
+            "",
+            Action::ToggleKeymap,
+        ),
+        command("Keyboard shortcuts", "? · F1", Action::ToggleHelp),
+        command("Quit", "q · Ctrl-C twice", Action::Quit),
+    ]
+}
+
 fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
@@ -1985,12 +2389,6 @@ fn sql_value(value: &str) -> String {
     } else {
         format!("'{}'", value.replace('\'', "''"))
     }
-}
-
-fn is_destructive_sql(sql: &str) -> bool {
-    sql.split_whitespace()
-        .next()
-        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("DELETE"))
 }
 
 fn contains_transaction_control(sql: &str) -> bool {
@@ -2008,10 +2406,6 @@ fn contains_transaction_control(sql: &str) -> bool {
             "PREPARE",
         ],
     )
-}
-
-fn contains_destructive_statement(sql: &str) -> bool {
-    statement_starts_with_any(sql, &["DELETE", "DROP", "TRUNCATE"])
 }
 
 fn statement_starts_with_any(sql: &str, keywords: &[&str]) -> bool {
@@ -2316,7 +2710,9 @@ mod tests {
             .iter()
             .position(|entry| entry.id == "schema:public:Tables:employees")
             .expect("employee table in explorer");
-        app.update(Action::ClickExplorerNode(index)).await;
+        app.focus = Focus::Explorer;
+        app.explorer_selection = index;
+        app.update(Action::InspectSelectedTable).await;
         assert_eq!(app.focus, Focus::Results);
         assert!(app.inspector_loading);
         app.handle_database_event(DatabaseEvent::TableInspected(TableDetails {
@@ -2784,9 +3180,9 @@ mod tests {
         assert!(!contains_transaction_control(
             "SELECT 'BEGIN; COMMIT'; -- ROLLBACK\nSELECT 2;"
         ));
-        assert!(contains_destructive_statement(
-            "CREATE TABLE demo (id bigint); DELETE FROM demo;"
-        ));
+        assert!(
+            crate::sql::risk::assess("CREATE TABLE demo (id bigint); DELETE FROM demo;").is_some()
+        );
     }
 
     #[test]
@@ -2808,5 +3204,166 @@ mod tests {
             InspectorSection::Overview.previous(),
             InspectorSection::Indexes
         );
+    }
+
+    fn explorer_with_tables(app: &mut App, tables: &[&str]) {
+        app.catalog.schemas = vec![crate::database::SchemaCatalog {
+            name: "public".into(),
+            tables: tables.iter().map(|table| (*table).to_owned()).collect(),
+            ..Default::default()
+        }];
+        app.explorer_open.extend([
+            "database".into(),
+            "schema:public".into(),
+            "schema:public:Tables".into(),
+        ]);
+    }
+
+    fn explorer_index(app: &App, table: &str) -> usize {
+        app.explorer_entries()
+            .iter()
+            .position(|entry| entry.id == format!("schema:public:Tables:{table}"))
+            .expect("table in explorer")
+    }
+
+    #[tokio::test]
+    async fn clicking_tables_previews_rows_in_one_reusable_tab() {
+        let mut app = app();
+        app.connection = ConnectionState::Connected;
+        explorer_with_tables(&mut app, &["Employees", "teams"]);
+        let tabs_before = app.query_tabs.len();
+
+        app.update(Action::ClickExplorerNode(explorer_index(&app, "Employees")))
+            .await;
+        assert_eq!(
+            app.query,
+            "SELECT *\nFROM \"public\".\"Employees\"\nLIMIT 100;"
+        );
+        assert_eq!(app.focus, Focus::Results);
+        assert_eq!(app.query_tabs.len(), tabs_before + 1);
+        app.handle_database_event(DatabaseEvent::QueryFailed("done".into()));
+
+        app.update(Action::ClickExplorerNode(explorer_index(&app, "teams")))
+            .await;
+        assert_eq!(app.query, "SELECT *\nFROM \"public\".\"teams\"\nLIMIT 100;");
+        assert_eq!(
+            app.query_tabs.len(),
+            tabs_before + 1,
+            "preview tab is reused"
+        );
+        app.handle_database_event(DatabaseEvent::QueryFailed("done".into()));
+
+        // Editing the preview makes it a normal tab; the next preview opens a new one.
+        app.focus = Focus::Editor;
+        app.update(Action::EnterInsertMode).await;
+        app.update(Action::Insert(' ')).await;
+        app.update(Action::ClickExplorerNode(explorer_index(&app, "Employees")))
+            .await;
+        assert_eq!(app.query_tabs.len(), tabs_before + 2);
+    }
+
+    #[tokio::test]
+    async fn standard_keymap_keeps_the_editor_ready_for_typing() {
+        let mut app = app();
+        app.set_keymap(Keymap::Standard);
+        assert_eq!(app.mode, Mode::Insert);
+        app.update(Action::FocusResults).await;
+        assert_eq!(app.mode, Mode::Normal);
+        app.update(Action::FocusEditor).await;
+        assert_eq!(app.mode, Mode::Insert);
+        assert_eq!(
+            app.storage.setting("editor.keymap").unwrap().as_deref(),
+            Some("standard")
+        );
+
+        app.query.clear();
+        app.cursor = 0;
+        app.update(Action::AcceptCompletionOrIndent).await;
+        assert_eq!(app.query, "    ");
+
+        app.set_keymap(Keymap::Vim);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[tokio::test]
+    async fn first_launch_asks_for_an_editing_style_then_a_connection() {
+        let mut app = app();
+        app.start(false);
+        assert_eq!(
+            app.finder.as_ref().map(|finder| finder.kind),
+            Some(FinderKind::EditingStyle)
+        );
+        app.update(Action::OverlayAccept).await;
+        assert_eq!(app.keymap, Keymap::Standard);
+        assert_eq!(
+            app.finder.as_ref().map(|finder| finder.kind),
+            Some(FinderKind::Connections)
+        );
+
+        let mut returning = App::with_storage(
+            DatabaseService::spawn().0,
+            std::mem::replace(&mut app.storage, Storage::memory().unwrap()),
+        );
+        assert_eq!(returning.keymap, Keymap::Standard);
+        returning.start(true);
+        assert!(returning.finder.is_none());
+    }
+
+    #[tokio::test]
+    async fn command_palette_runs_the_selected_command() {
+        let mut app = app();
+        app.update(Action::OpenCommandPalette).await;
+        for character in "explorer".chars() {
+            app.update(Action::OverlayInsert(character)).await;
+        }
+        let visible = app.explorer_visible;
+        app.update(Action::OverlayAccept).await;
+        assert!(app.finder.is_none());
+        assert_eq!(app.explorer_visible, !visible);
+    }
+
+    #[tokio::test]
+    async fn missing_passwords_are_prompted_for_and_never_saved() {
+        let mut app = app();
+        app.connect("postgres://me@db.example.com/app".into()).await;
+        app.handle_database_event(DatabaseEvent::ConnectionFailed {
+            message: "db.example.com:5432/app: the server requires a password".into(),
+            needs_password: true,
+        });
+        let prompt = app.password_prompt.as_ref().expect("password prompt");
+        assert_eq!(prompt.connection, "postgres://me@db.example.com/app");
+        app.update(Action::Paste("hunter2".into())).await;
+        assert_eq!(app.password_prompt.as_ref().unwrap().input, "hunter2");
+        app.update(Action::OverlayAccept).await;
+        assert!(app.password_prompt.is_none());
+        assert_eq!(app.connection, ConnectionState::Connecting);
+
+        app.handle_database_event(DatabaseEvent::Connected {
+            database_name: "app".into(),
+            completion_items: Vec::new(),
+            relation_items: Vec::new(),
+            catalog: DatabaseCatalog::default(),
+            server: ServerInfo {
+                endpoint: "db.example.com:5432/app".into(),
+                version: "17".into(),
+                encrypted: true,
+                local: false,
+            },
+            cancel: None,
+        });
+        let saved = app.storage.connections().unwrap();
+        assert_eq!(saved[0].connection, "postgres://me@db.example.com/app");
+        assert!(!saved[0].connection.contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn pasting_a_url_into_the_connection_picker_connects() {
+        let mut app = app();
+        app.update(Action::OpenConnections).await;
+        app.update(Action::Paste("postgres://me:pw@localhost/app".into()))
+            .await;
+        app.update(Action::OverlayAccept).await;
+        assert!(app.finder.is_none());
+        assert_eq!(app.connection, ConnectionState::Connecting);
     }
 }
