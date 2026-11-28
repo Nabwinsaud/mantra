@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-11-28
+
+Mantra now connects to hosted and tunnelled PostgreSQL over TLS, is approachable on first launch
+without knowing vim, and turns result sets and the schema diagram into tools you can work with.
 
 ### Added
 
@@ -24,6 +27,15 @@
   comments or inside `WITH` — now require confirmation; previously only a leading `DELETE` did.
 - Log output no longer draws over the terminal UI; it is written to `mantra.log`.
 - Each schema diagram open no longer starts another local server.
+
+### Usage and compatibility
+
+- Enter or a click on an Explorer table now previews its rows; press `s` for its structure.
+- `Ctrl-C` cancels a running query instead of quitting immediately; press it twice to quit.
+- The first launch asks for an editing style; existing vim users can pick Vim and keep every
+  binding.
+- Supported package channels: Homebrew, signed APT, and the curl installer. AUR publication
+  remains deferred.
 
 ## 0.2.0 — 2026-09-09
 
