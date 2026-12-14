@@ -5,10 +5,10 @@ against a disposable PostgreSQL seeded with `seed.sql`.
 
 ```sh
 brew install vhs
-docker run -d --name mantra-demo-pg -e POSTGRES_PASSWORD=demo -e POSTGRES_DB=shop \
+docker run -d --name mantra-demo-pg -e POSTGRES_PASSWORD=demo -e POSTGRES_DB=agentops \
   -p 5499:5432 postgres:17-alpine
-docker exec -i mantra-demo-pg psql -q -U postgres -d shop < docs/demo/seed.sql
-docker exec -i mantra-demo-pg psql -q -U postgres -d shop < docs/demo/seed-large.sql
+docker exec -i mantra-demo-pg psql -q -U postgres -d agentops < docs/demo/seed.sql
+docker exec -i mantra-demo-pg psql -q -U postgres -d agentops < docs/demo/seed-large.sql
 cargo build --release
 mkdir -p /tmp/mantra-demo-ws
 MANTRA_DEMO_WS=/tmp/mantra-demo-ws vhs docs/demo/demo.tape   # run from the repo root
@@ -17,5 +17,7 @@ docker rm -f mantra-demo-pg
 
 Use an empty `MANTRA_DEMO_WS` directory so no saved query tabs are restored into the recording.
 The tape runs Mantra with a temporary `HOME`, so it shows the first-run screens and never touches
-your own settings or saved connections. `seed-large.sql` adds the multi-schema tables used to
+your own settings or saved connections. `seed.sql` is a small AI agent platform (agents, conversations, messages, tool calls) with
+foreign keys left unindexed on purpose, so the plan explainer and health check have real
+findings. `seed-large.sql` adds the multi-schema tables (auth, rag, evals, billing) used to
 exercise the schema diagram.

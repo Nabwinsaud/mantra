@@ -22,7 +22,8 @@ use sqlparser::{
 };
 use tokio::sync::mpsc;
 use tokio_postgres::{
-    CancelToken, Client, Column, NoTls, Row,
+    CancelToken, Client, Column, GenericClient, NoTls, Row,
+    error::ErrorPosition,
     types::{FromSql, Type},
 };
 
@@ -52,6 +53,8 @@ pub struct ResultKeyColumn {
 #[derive(Debug, Clone, Default)]
 pub struct DatabaseCatalog {
     pub schemas: Vec<SchemaCatalog>,
+    /// `schema.table.column` for each index's leading column.
+    pub indexed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -161,6 +164,9 @@ pub enum DatabaseEvent {
     QueryFinished(QueryResult),
     TransactionFinished {
         elapsed: Duration,
+        /// The last statement's outcome: its rows, or its command status.
+        result: Option<QueryResult>,
+        statements: usize,
         completion_items: Vec<String>,
         relation_items: Vec<String>,
         catalog: DatabaseCatalog,
@@ -289,9 +295,13 @@ impl DatabaseService {
                                 let _ = events_tx.send(DatabaseEvent::QueryFinished(result)).await;
                             }
                             Err(error) => {
-                                let _ = events_tx
-                                    .send(DatabaseEvent::QueryFailed(safe_error(&error)))
-                                    .await;
+                                let mut message = safe_error(&error);
+                                if let Some(ErrorPosition::Original(position)) =
+                                    error.as_db_error().and_then(|db| db.position())
+                                {
+                                    message.push_str(&error_location(&sql, *position as usize));
+                                }
+                                let _ = events_tx.send(DatabaseEvent::QueryFailed(message)).await;
                             }
                         }
                     }
@@ -312,8 +322,28 @@ impl DatabaseService {
                                 continue;
                             }
                         };
-                        match transaction.batch_execute(&sql).await {
-                            Ok(()) => match transaction.commit().await {
+                        // Run all but the last statement as a batch, then the last one as a
+                        // query so its rows (if any) can be shown.
+                        let statements = crate::sql::statement::all(&sql);
+                        let count = statements.as_ref().map_or(1, Vec::len);
+                        let outcome = match statements.as_deref() {
+                            Some([prefix @ .., last]) => {
+                                let mut outcome = Ok(None);
+                                for statement in prefix {
+                                    if let Err(error) = transaction.batch_execute(statement).await {
+                                        outcome = Err(error);
+                                        break;
+                                    }
+                                }
+                                match outcome {
+                                    Ok(_) => execute_query(&transaction, last).await.map(Some),
+                                    error => error,
+                                }
+                            }
+                            _ => transaction.batch_execute(&sql).await.map(|()| None),
+                        };
+                        match outcome {
+                            Ok(result) => match transaction.commit().await {
                                 Ok(()) => {
                                     let elapsed = started.elapsed();
                                     let (completion_items, relation_items) =
@@ -322,6 +352,8 @@ impl DatabaseService {
                                     let _ = events_tx
                                         .send(DatabaseEvent::TransactionFinished {
                                             elapsed,
+                                            result,
+                                            statements: count,
                                             completion_items,
                                             relation_items,
                                             catalog,
@@ -595,18 +627,10 @@ impl QueryResult {
     fn from_rows(
         columns: Vec<String>,
         sources: Vec<Option<ResultColumnSource>>,
-        rows: Vec<Row>,
+        rows: Vec<Vec<String>>,
         elapsed: Duration,
         command_status: Option<String>,
     ) -> Self {
-        let rows = rows
-            .iter()
-            .map(|row| {
-                (0..row.len())
-                    .map(|index| display_cell(row, index))
-                    .collect()
-            })
-            .collect();
         Self {
             columns,
             rows,
@@ -617,7 +641,13 @@ impl QueryResult {
     }
 }
 
-async fn execute_query(client: &Client, sql: &str) -> Result<QueryResult, tokio_postgres::Error> {
+/// Rows kept per result; the rest are counted but not stored.
+pub const MAX_RESULT_ROWS: usize = 10_000;
+
+async fn execute_query(
+    client: &impl GenericClient,
+    sql: &str,
+) -> Result<QueryResult, tokio_postgres::Error> {
     let started = Instant::now();
     let statement = client.prepare(sql).await?;
     let columns = statement
@@ -632,12 +662,29 @@ async fn execute_query(client: &Client, sql: &str) -> Result<QueryResult, tokio_
         .query_raw(&statement, std::iter::empty::<&str>())
         .await?;
     pin_mut!(stream);
+    // Keep at most MAX_RESULT_ROWS in memory; count the rest so a huge SELECT cannot
+    // exhaust memory or freeze the grid. Ctrl-C still cancels a long transfer.
     let mut rows = Vec::new();
+    let mut total = 0_usize;
     while let Some(row) = stream.try_next().await? {
-        rows.push(row);
+        total += 1;
+        if rows.len() < MAX_RESULT_ROWS {
+            rows.push(
+                (0..row.len())
+                    .map(|index| display_cell(&row, index))
+                    .collect(),
+            );
+        }
     }
     let command_status =
-        command_status(sql, stream.rows_affected(), statement.columns().is_empty());
+        command_status(sql, stream.rows_affected(), statement.columns().is_empty()).or_else(|| {
+            (total > rows.len()).then(|| {
+                format!(
+                    "Showing the first {} of {total} rows · add LIMIT/OFFSET to see others",
+                    rows.len()
+                )
+            })
+        });
     Ok(QueryResult::from_rows(
         columns,
         sources,
@@ -689,7 +736,7 @@ fn command_status(sql: &str, affected: Option<u64>, no_columns: bool) -> Option<
 }
 
 async fn load_result_sources(
-    client: &Client,
+    client: &impl GenericClient,
     columns: &[Column],
 ) -> Vec<Option<ResultColumnSource>> {
     let mut tables = BTreeMap::new();
@@ -747,7 +794,7 @@ struct ResultTable {
     primary_key: Vec<(i16, String)>,
 }
 
-async fn load_result_table(client: &Client, oid: u32) -> Option<ResultTable> {
+async fn load_result_table(client: &impl GenericClient, oid: u32) -> Option<ResultTable> {
     let rows = client
         .query(
             "SELECT n.nspname, c.relname, a.attnum, a.attname,
@@ -810,7 +857,10 @@ fn display_cell(row: &Row, index: usize) -> String {
         Type::BYTEA => row
             .try_get::<_, Option<Vec<u8>>>(index)
             .map(|value| {
-                value.map_or_else(|| "NULL".into(), |bytes| format!("<{} bytes>", bytes.len()))
+                value.map_or_else(
+                    || crate::results::NULL.into(),
+                    |bytes| format!("<{} bytes>", bytes.len()),
+                )
             })
             .unwrap_or_else(|_| "<bytea>".into()),
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => {
@@ -818,7 +868,7 @@ fn display_cell(row: &Row, index: usize) -> String {
         }
         _ => row
             .try_get::<_, Option<RawValue>>(index)
-            .map(|value| value.map_or_else(|| "NULL".into(), |raw| raw.0))
+            .map(|value| value.map_or_else(|| crate::results::NULL.into(), |raw| raw.0))
             .unwrap_or_else(|_| format!("<{}>", type_name(row, index))),
     }
 }
@@ -936,7 +986,7 @@ impl<'a> FromSql<'a> for RawValue {
 fn format_optional<T: ToString>(value: Result<Option<T>, tokio_postgres::Error>) -> String {
     match value {
         Ok(Some(value)) => value.to_string(),
-        Ok(None) => "NULL".into(),
+        Ok(None) => crate::results::NULL.into(),
         Err(_) => "<unavailable>".into(),
     }
 }
@@ -957,6 +1007,25 @@ async fn set_read_only(client: &Client, read_only: bool) -> Result<(), tokio_pos
             "SET default_transaction_read_only = off"
         })
         .await
+}
+
+/// Points at PostgreSQL's 1-based character `position` in `sql`: line, column, and a caret.
+fn error_location(sql: &str, position: usize) -> String {
+    let offset = sql
+        .char_indices()
+        .nth(position.saturating_sub(1))
+        .map_or(sql.len(), |(offset, _)| offset);
+    let line_start = sql[..offset].rfind('\n').map_or(0, |index| index + 1);
+    let line_end = sql[offset..]
+        .find('\n')
+        .map_or(sql.len(), |index| offset + index);
+    let line = sql[..offset].matches('\n').count() + 1;
+    let column = sql[line_start..offset].chars().count() + 1;
+    format!(
+        "\n\nLine {line}, column {column}:\n  {}\n  {}^",
+        &sql[line_start..line_end],
+        " ".repeat(column - 1)
+    )
 }
 
 fn safe_error(error: &tokio_postgres::Error) -> String {
@@ -1064,8 +1133,21 @@ async fn load_catalog(client: &Client) -> DatabaseCatalog {
                 .push(function_name);
         }
     }
+    let indexed_sql = "
+        SELECT DISTINCT n.nspname || '.' || c.relname || '.' || a.attname
+        FROM pg_index i
+        JOIN pg_class c ON c.oid = i.indrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+    ";
+    let indexed = match client.query(indexed_sql, &[]).await {
+        Ok(rows) => rows.iter().map(|row| row.get(0)).collect(),
+        Err(_) => Vec::new(),
+    };
     DatabaseCatalog {
         schemas: schemas.into_values().collect(),
+        indexed,
     }
 }
 
@@ -1554,7 +1636,7 @@ mod tests {
             }
         }
     }
-    use super::{NoTls, decode_numeric, execute_query};
+    use super::{NoTls, decode_numeric, error_location, execute_query};
 
     #[tokio::test]
     #[ignore = "requires MANTRA_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
@@ -1635,6 +1717,17 @@ mod tests {
             raw.extend_from_slice(&digit.to_be_bytes());
         }
         raw
+    }
+
+    #[test]
+    fn error_location_points_at_the_failing_character() {
+        let sql = "SELECT 1;\nSELECT * current_date;";
+        let position = sql.find("current_date").unwrap() + 1;
+        assert_eq!(
+            error_location(sql, position),
+            "\n\nLine 2, column 10:\n  SELECT * current_date;\n           ^"
+        );
+        assert!(error_location("SELECT", 99).contains("Line 1, column 7"));
     }
 
     #[test]

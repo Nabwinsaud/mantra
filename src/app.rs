@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    action::Action,
+    action::{Action, Motion, Operator},
     database::{
         CancelHandle, DatabaseCatalog, DatabaseEvent, DatabaseService, QueryResult, ServerInfo,
         TableDetails,
@@ -112,16 +112,25 @@ pub enum FinderKind {
     Commands,
     Connections,
     EditingStyle,
+    Theme,
 }
 
 #[derive(Debug, Clone)]
 pub enum FinderItem {
     Saved(SavedQuery),
     History(HistoryEntry),
-    Table { schema: String, table: String },
+    Table {
+        schema: String,
+        table: String,
+    },
     Command(PaletteCommand),
     Connection(SavedConnection),
     EditingStyle(Keymap),
+    /// An index into `theme::THEMES`; `saved` marks the theme in the settings.
+    Theme {
+        index: usize,
+        saved: bool,
+    },
 }
 
 /// A command palette entry.
@@ -138,6 +147,8 @@ pub struct CellViewer {
     pub value: String,
     pub raw: String,
     pub scroll: u16,
+    /// Set when the viewer shows an explained query plan, drawn as a report.
+    pub plan: Option<crate::plan::PlanReport>,
 }
 
 /// A masked prompt for a password the server asked for. Never stored.
@@ -148,42 +159,135 @@ pub struct PasswordPrompt {
 }
 
 impl FinderItem {
+    /// The primary text of a finder row; fuzzy matches are highlighted in it.
+    pub fn title(&self) -> String {
+        match self {
+            Self::Saved(query) => query.name.clone(),
+            Self::History(entry) => one_line(&entry.sql),
+            Self::Table { table, .. } => table.clone(),
+            Self::Command(command) => command.label.into(),
+            Self::Connection(connection) => connection.name.clone(),
+            Self::EditingStyle(Keymap::Standard) => "Standard".into(),
+            Self::EditingStyle(Keymap::Vim) => "Vim".into(),
+            Self::Theme { index, .. } => crate::theme::THEMES[*index].name.into(),
+        }
+    }
+
+    /// Secondary text after the title, also searchable.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Saved(query) => one_line(&query.sql),
+            Self::Table { schema, .. } => schema.clone(),
+            Self::Connection(connection) => connection.connection.clone(),
+            Self::EditingStyle(Keymap::Standard) => {
+                "type right away · Ctrl-Enter or F5 run · Ctrl-P commands".into()
+            }
+            Self::EditingStyle(Keymap::Vim) => {
+                "modal editing · i insert · Esc normal · Space leader".into()
+            }
+            Self::Theme { index, .. } => crate::theme::THEMES[*index].description.into(),
+            Self::History(_) | Self::Command(_) => String::new(),
+        }
+    }
+
+    /// Right-aligned, dimmed facts: shortcut keys, run time, age.
+    pub fn meta(&self) -> String {
+        match self {
+            Self::History(entry) => {
+                let duration = entry
+                    .duration_ms
+                    .map_or_else(String::new, |milliseconds| format!("{milliseconds}ms · "));
+                format!(
+                    "{}{duration}{}",
+                    if entry.success { "✓ " } else { "✗ " },
+                    age(&entry.executed_at)
+                )
+            }
+            Self::Saved(query) => query.database_name.clone(),
+            Self::Command(command) => command.keys.into(),
+            Self::Theme { saved: true, .. } => "✓ current".into(),
+            _ => String::new(),
+        }
+    }
+
+    /// What the fuzzy matcher sees: the title, then the detail.
+    pub fn search_text(&self) -> String {
+        let detail = self.detail();
+        if detail.is_empty() {
+            self.title()
+        } else {
+            format!("{}  {detail}", self.title())
+        }
+    }
+
     pub fn sql(&self) -> &str {
         match self {
             Self::Saved(query) => &query.sql,
             Self::History(entry) => &entry.sql,
-            Self::Table { .. } | Self::Command(_) | Self::Connection(_) | Self::EditingStyle(_) => {
-                ""
-            }
+            Self::Table { .. }
+            | Self::Command(_)
+            | Self::Connection(_)
+            | Self::EditingStyle(_)
+            | Self::Theme { .. } => "",
         }
     }
+}
 
-    pub fn label(&self) -> String {
-        match self {
-            Self::Saved(query) => query.name.clone(),
-            Self::History(entry) => {
-                let status = if entry.success { "✓" } else { "✗" };
-                let summary = entry.sql.lines().next().unwrap_or_default();
-                let duration = entry
-                    .duration_ms
-                    .map_or_else(|| "—".into(), |milliseconds| format!("{milliseconds}ms"));
-                format!(
-                    "{status} {}  {duration:>7}  #{:<4} {summary}",
-                    entry.executed_at, entry.id
-                )
-            }
-            Self::Table { schema, table } => format!("{schema}.{table}"),
-            Self::Command(command) => format!("{:<46} {}", command.label, command.keys),
-            Self::Connection(connection) => {
-                format!("{:<32} {}", connection.name, connection.connection)
-            }
-            Self::EditingStyle(Keymap::Standard) => {
-                "Standard  type right away · Ctrl-Enter run · Ctrl-P commands".into()
-            }
-            Self::EditingStyle(Keymap::Vim) => {
-                "Vim       modal editing · i insert · Esc normal · Space leader".into()
-            }
-        }
+/// Replaces EXPLAIN (FORMAT JSON) output with the readable report, one line per row.
+fn plan_report(
+    result: QueryResult,
+    indexed: &[String],
+) -> (QueryResult, Option<crate::plan::PlanReport>) {
+    let report = result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|json| crate::plan::report(json, indexed));
+    match report {
+        Some(report) => (
+            QueryResult {
+                columns: vec!["query plan".into()],
+                rows: report.text().into_iter().map(|line| vec![line]).collect(),
+                sources: vec![None],
+                command_status: Some("Query plan report".into()),
+                ..result
+            },
+            Some(report),
+        ),
+        None => (result, None),
+    }
+}
+
+/// The statement under the cursor, padded with the newlines and spaces that precede it in the
+/// buffer, so PostgreSQL's error position maps to the editor's own line and column.
+fn at_buffer_position(query: &str, cursor: usize) -> String {
+    let statement = crate::sql::statement::current(query, cursor);
+    let start = (statement.as_ptr() as usize).saturating_sub(query.as_ptr() as usize);
+    let before = &query[..start.min(query.len())];
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    format!(
+        "{}{}{statement}",
+        "\n".repeat(before.matches('\n').count()),
+        " ".repeat(before[line_start..].chars().count())
+    )
+}
+
+/// SQL on one line, whitespace collapsed, for list rows.
+fn one_line(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// "3m ago" from SQLite's UTC CURRENT_TIMESTAMP text.
+fn age(timestamp: &str) -> String {
+    let Ok(then) = chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S") else {
+        return timestamp.to_owned();
+    };
+    let seconds = (chrono::Utc::now().naive_utc() - then).num_seconds().max(0);
+    match seconds {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", seconds / 60),
+        3600..86_400 => format!("{}h ago", seconds / 3600),
+        _ => format!("{}d ago", seconds / 86_400),
     }
 }
 
@@ -215,6 +319,8 @@ pub struct ConfirmationDialogState {
     pub message: String,
     pub sql: String,
     pub kind: ConfirmationKind,
+    /// Drawn in red: affects every row or removes structure.
+    pub severe: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +401,8 @@ pub struct App {
     pub result_filter_editing: bool,
     pub result_total_rows: usize,
     pub cell_viewer: Option<CellViewer>,
+    /// The shown result is this explained plan as text lines, not database rows.
+    pub result_report: Option<crate::plan::PlanReport>,
     result_all_rows: Vec<Vec<String>>,
     last_password: Option<String>,
     completion_hidden: Option<(usize, usize)>,
@@ -305,6 +413,16 @@ pub struct App {
     database: DatabaseService,
     storage: Storage,
     restored_database: Option<String>,
+    /// The running query is an EXPLAIN whose JSON becomes a readable report.
+    explaining: bool,
+    /// The theme to return to when the theme picker is cancelled.
+    theme_before: Option<usize>,
+    /// Consecutive typed characters undo together, a word at a time.
+    typing_run: bool,
+    /// The column up/down movement aims for, kept across shorter lines.
+    preferred_column: Option<usize>,
+    /// The vim register: text yanked or deleted, and whether it holds whole lines.
+    register: Option<(String, bool)>,
 }
 
 impl App {
@@ -318,6 +436,14 @@ impl App {
 
     pub fn with_storage(database: DatabaseService, storage: Storage) -> Self {
         let query = "SELECT 1;".to_owned();
+        if let Some(index) = storage
+            .setting("ui.theme")
+            .ok()
+            .flatten()
+            .and_then(|name| crate::theme::find(&name))
+        {
+            crate::theme::set(index);
+        }
         let keymap = match storage.setting("editor.keymap").ok().flatten().as_deref() {
             Some("standard") => Keymap::Standard,
             _ => Keymap::Vim,
@@ -382,6 +508,7 @@ impl App {
             result_filter_editing: false,
             result_total_rows: 0,
             cell_viewer: None,
+            result_report: None,
             result_all_rows: Vec::new(),
             last_password: None,
             completion_hidden: None,
@@ -392,6 +519,11 @@ impl App {
             database,
             storage,
             restored_database: None,
+            explaining: false,
+            theme_before: None,
+            typing_run: false,
+            preferred_column: None,
+            register: None,
         };
         app.keymap = keymap;
         app.sync_keymap_mode();
@@ -443,8 +575,18 @@ impl App {
             self.cursor,
             &self.completion_items,
             &self.relation_items,
+            &self.function_signatures(),
             self.completion_forced,
         )
+    }
+
+    /// Every function in the user's schemas, as `name(args)`.
+    pub fn function_signatures(&self) -> Vec<String> {
+        self.catalog
+            .schemas
+            .iter()
+            .flat_map(|schema| schema.functions.iter().cloned())
+            .collect()
     }
 
     fn set_keymap(&mut self, keymap: Keymap) {
@@ -487,6 +629,14 @@ impl App {
         if action != Action::Interrupt {
             self.quit_armed = false;
         }
+        let typing = matches!(action, Action::Insert(_));
+        let vertical = matches!(
+            action,
+            Action::MoveUp
+                | Action::MoveDown
+                | Action::CompletionUpOrMoveUp
+                | Action::CompletionDownOrMoveDown
+        );
         match action {
             Action::Noop => {}
             Action::Quit => self.should_quit = true,
@@ -530,10 +680,18 @@ impl App {
                 }
             }
             Action::DismissCompletion => {
+                if self.completion_candidates().is_empty() {
+                    // Esc does nothing in standard editing; vim users land here by habit.
+                    self.status_message = Some(
+                        "Standard editing is on · Ctrl-P, type \"vim\" to switch to vim keys"
+                            .into(),
+                    );
+                }
                 self.completion_forced = false;
                 self.completion_hidden = Some((self.cursor, self.query.len()));
             }
             Action::OverlayDelete => self.overlay_delete(),
+            Action::OverlayClear => self.overlay_clear(),
             Action::ToggleReadOnly => {
                 let read_only = !self.read_only;
                 if self.connection == ConnectionState::Connected {
@@ -556,6 +714,30 @@ impl App {
                 }
             }
             Action::ViewResultCell => self.open_cell_viewer(),
+            Action::ViewResultRecord => self.open_record_viewer(),
+            Action::YankResultColumn => self.yank_result_column(),
+            Action::ExplainQuery => self.explain(false).await,
+            Action::ExplainAnalyzeQuery => self.explain(true).await,
+            Action::OpenThemePicker => {
+                self.theme_before = Some(crate::theme::index());
+                self.open_finder(FinderKind::Theme);
+                if let Some(finder) = &mut self.finder {
+                    finder.selected = crate::theme::index();
+                }
+            }
+            Action::HealthCheck => {
+                if self.connection != ConnectionState::Connected {
+                    self.error = Some("connect to PostgreSQL before running a health check".into());
+                } else if self.query_running {
+                    self.error = Some("a query is already running".into());
+                } else {
+                    self.execute_statement(crate::sql::meta::HEALTH_CHECK.into())
+                        .await;
+                    if self.running_statement.is_some() {
+                        self.running_statement = Some("\\health".into());
+                    }
+                }
+            }
             Action::OpenExportMenu => {
                 self.open_finder(FinderKind::Commands);
                 if let Some(finder) = &mut self.finder {
@@ -588,15 +770,19 @@ impl App {
                     self.error = Some("a query is already running".into());
                 } else if statement.is_empty() {
                     self.error = Some("no SQL statement under the cursor".into());
+                } else if let Some(meta) = crate::sql::meta::parse(&statement) {
+                    self.run_meta_command(statement.trim(), meta).await;
                 } else if let Some(risk) = crate::sql::risk::assess(&statement) {
                     self.confirmation_dialog = Some(ConfirmationDialogState {
                         title: risk.title.into(),
                         message: risk.message(),
                         sql: statement,
                         kind: ConfirmationKind::ExecuteDestructiveSql,
+                        severe: risk.severe,
                     });
                 } else {
-                    self.execute_statement(statement).await;
+                    let positioned = at_buffer_position(&self.query, self.cursor);
+                    self.execute_statement(positioned).await;
                 }
             }
             Action::RunBufferTransaction => {
@@ -622,6 +808,7 @@ impl App {
                         ),
                         sql: script,
                         kind: ConfirmationKind::ExecuteDestructiveTransaction,
+                        severe: risk.severe,
                     });
                 } else {
                     self.execute_transaction(script).await;
@@ -650,8 +837,10 @@ impl App {
                 let line_end = self.query[self.cursor..]
                     .find('\n')
                     .map_or(self.query.len(), |offset| self.cursor + offset);
-                self.query.insert(line_end, '\n');
-                self.cursor = line_end + 1;
+                self.cursor = line_end;
+                let indent = self.indent_for_new_line();
+                self.query.insert_str(line_end, &format!("\n{indent}"));
+                self.cursor = line_end + 1 + indent.len();
                 self.mode = Mode::Insert;
                 self.completion_index = 0;
             }
@@ -661,15 +850,16 @@ impl App {
                 let line_start = self.query[..self.cursor]
                     .rfind('\n')
                     .map_or(0, |position| position + 1);
-                self.query.insert(line_start, '\n');
-                self.cursor = line_start;
+                let indent = leading_whitespace(&self.query[line_start..]).to_owned();
+                self.query.insert_str(line_start, &format!("{indent}\n"));
+                self.cursor = line_start + indent.len();
                 self.mode = Mode::Insert;
                 self.completion_index = 0;
             }
-            Action::DeleteCurrentLine => {
-                self.record_edit();
-                self.delete_current_line();
-            }
+            Action::Operate(operator, motion) => self.operate(operator, motion),
+            Action::PasteAfter => self.paste_register(true),
+            Action::PasteBefore => self.paste_register(false),
+            Action::FormatStatement => self.format_statement(),
             Action::Undo => self.undo(),
             Action::Redo => self.redo(),
             Action::YankResultCell => self.yank_result_cell(),
@@ -692,6 +882,7 @@ impl App {
                             .into(),
                         sql,
                         kind: ConfirmationKind::OpenDeleteSql,
+                        severe: false,
                     });
                 }
                 Err(message) => self.status_message = Some(message),
@@ -836,6 +1027,9 @@ impl App {
                 if self.password_prompt.take().is_some() {
                     self.status_message = Some("Connection cancelled".into());
                 }
+                if let Some(index) = self.theme_before.take() {
+                    crate::theme::set(index);
+                }
                 self.finder = None;
                 self.save_dialog = None;
                 self.close_tab_dialog = None;
@@ -900,9 +1094,18 @@ impl App {
                 self.status_message = Some("Opened a new SQL buffer".into());
             }
             Action::RequestCloseQueryTab => {
+                self.sync_active_query_tab();
                 self.close_tab_dialog = Some(CloseTabDialogState {
                     tab_index: self.active_query_tab,
                 });
+                // Only unsaved work needs a confirmation; previews and saved tabs close at once.
+                if self
+                    .query_tabs
+                    .get(self.active_query_tab)
+                    .is_some_and(|tab| tab.preview_of.is_some() || !tab.is_modified())
+                {
+                    self.confirm_close_query_tab();
+                }
             }
             Action::ConfirmCloseQueryTab => self.confirm_close_query_tab(),
             Action::NextQueryTab => {
@@ -943,15 +1146,18 @@ impl App {
                     self.record_edit();
                     let prefix_len = completion::prefix(&self.query, self.cursor).len();
                     let start = self.cursor - prefix_len;
-                    self.query.replace_range(start..self.cursor, candidate);
-                    self.cursor = start + candidate.len();
+                    let (text, offset) =
+                        completion::insertion(candidate, &self.function_signatures());
+                    self.query.replace_range(start..self.cursor, &text);
+                    self.cursor = start + offset;
                     self.completion_index = 0;
                     self.completion_forced = false;
                 } else {
                     self.completion_forced = false;
                     self.record_edit();
-                    self.query.insert(self.cursor, '\n');
-                    self.cursor += 1;
+                    let indent = self.indent_for_new_line();
+                    self.query.insert_str(self.cursor, &format!("\n{indent}"));
+                    self.cursor += 1 + indent.len();
                 }
             }
             Action::AcceptCompletionOrIndent => {
@@ -995,10 +1201,25 @@ impl App {
                 }
             }
             Action::Insert(character) => {
-                self.record_edit();
-                self.query.insert(self.cursor, character);
-                self.cursor += character.len_utf8();
+                if !self.typing_run || character.is_whitespace() {
+                    self.record_edit();
+                }
+                self.typing_run = true;
+                self.insert_typed(character);
                 self.completion_index = 0;
+            }
+            Action::DeleteWordBackward => {
+                if self.cursor > 0 {
+                    self.record_edit();
+                    let start = word_start_before(&self.query, self.cursor);
+                    self.query.drain(start..self.cursor);
+                    self.cursor = start;
+                    self.completion_index = 0;
+                }
+            }
+            Action::ToggleComment => {
+                self.record_edit();
+                self.toggle_comment();
             }
             Action::Paste(text) if self.overlay_active() => {
                 for character in text.chars().filter(|character| !character.is_control()) {
@@ -1010,6 +1231,11 @@ impl App {
                 if !text.is_empty() {
                     self.record_edit();
                 }
+                // Windows line endings and tabs would throw off columns and the cursor.
+                let text = text
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .replace('\t', "    ");
                 self.query.insert_str(self.cursor, &text);
                 self.cursor += text.len();
                 self.completion_index = 0;
@@ -1071,6 +1297,13 @@ impl App {
                     self.move_vertical(1);
                 }
             }
+        }
+        self.preview_theme();
+        if !typing {
+            self.typing_run = false;
+        }
+        if !vertical {
+            self.preferred_column = None;
         }
         if self.focus != previous_focus {
             self.key_sequence = None;
@@ -1162,23 +1395,31 @@ impl App {
                         None,
                     );
                 }
-                self.result_all_rows = result.rows.clone();
-                self.result_total_rows = result.rows.len();
-                self.result_sort = None;
-                self.result_filter.clear();
-                self.result_filter_editing = false;
-                self.result = Some(result);
-                self.result_row = 0;
-                self.result_column = 0;
-                self.error = None;
+                let (result, plan) = if std::mem::take(&mut self.explaining) {
+                    plan_report(result, &self.catalog.indexed)
+                } else {
+                    (result, None)
+                };
+                self.show_result(result);
+                // A plan report reads best whole: open it in the report viewer too.
+                if let Some(plan) = plan {
+                    self.result_report = Some(plan);
+                    self.open_report_viewer();
+                }
             }
             DatabaseEvent::TransactionFinished {
                 elapsed,
+                result,
+                statements,
                 completion_items,
                 relation_items,
                 catalog,
             } => {
                 self.query_running = false;
+                let reads_only = self
+                    .running_statement
+                    .as_deref()
+                    .is_some_and(crate::sql::statement::only_reads);
                 if let Some(statement) = self.running_statement.take()
                     && let Some(database_name) = self.database_name.as_deref()
                 {
@@ -1193,21 +1434,42 @@ impl App {
                 self.completion_items = completion_items;
                 self.relation_items = relation_items;
                 self.catalog = catalog;
-                self.result = Some(QueryResult {
-                    columns: vec!["transaction".into()],
-                    command_status: Some("Transaction committed atomically".into()),
-                    rows: vec![vec!["committed atomically".into()]],
+                let plural = if statements == 1 { "" } else { "s" };
+                let summary = if reads_only {
+                    format!("Ran {statements} statement{plural}")
+                } else {
+                    format!("Transaction committed · {statements} statement{plural}")
+                };
+                let mut result = result.unwrap_or_else(|| QueryResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
                     elapsed,
-                    sources: vec![None],
+                    sources: Vec::new(),
+                    command_status: None,
                 });
-                self.result_row = 0;
-                self.result_column = 0;
-                self.error = None;
-                self.status_message =
-                    Some("Transaction committed; schema metadata refreshed".into());
+                let shows_rows = !result.columns.is_empty();
+                // The status reads e.g. "Ran 3 statements · last: 4 rows" or
+                // "Transaction committed · 2 statements · last: 1 row inserted".
+                let last = result.command_status.take().unwrap_or_else(|| {
+                    match (shows_rows, result.rows.len()) {
+                        (false, _) => "completed".into(),
+                        (true, 1) => "1 row".into(),
+                        (true, count) => format!("{count} rows"),
+                    }
+                });
+                result.command_status = Some(if statements > 1 {
+                    format!("{summary} · last: {last}")
+                } else if shows_rows {
+                    summary
+                } else {
+                    format!("{summary} · {last}")
+                });
+                result.elapsed = elapsed;
+                self.show_result(result);
             }
             DatabaseEvent::QueryFailed(message) => {
                 self.query_running = false;
+                self.explaining = false;
                 if self.status_message.as_deref() == Some("Cancelling the running query…") {
                     self.status_message = Some("Query cancelled".into());
                 }
@@ -1508,7 +1770,7 @@ impl App {
             .enumerate()
             .map(|(index, item)| Candidate {
                 index,
-                label: item.label(),
+                label: item.search_text(),
             })
             .collect::<Vec<_>>();
         let mut matcher = Matcher::new(Config::DEFAULT);
@@ -1522,6 +1784,34 @@ impl App {
         .into_iter()
         .map(|(candidate, _)| candidate.index)
         .collect()
+    }
+
+    /// Character positions in `text` that the finder query matched, for highlighting.
+    pub fn finder_highlights(&self, text: &str) -> Vec<usize> {
+        let Some(finder) = self
+            .finder
+            .as_ref()
+            .filter(|finder| !finder.input.trim().is_empty())
+        else {
+            return Vec::new();
+        };
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let mut buffer = Vec::new();
+        let mut indices = Vec::new();
+        Pattern::new(
+            &finder.input,
+            CaseMatching::Ignore,
+            Normalization::Smart,
+            AtomKind::Fuzzy,
+        )
+        .indices(
+            nucleo_matcher::Utf32Str::new(text, &mut buffer),
+            &mut matcher,
+            &mut indices,
+        );
+        indices.sort_unstable();
+        indices.dedup();
+        indices.into_iter().map(|index| index as usize).collect()
     }
 
     fn save_query(&mut self) {
@@ -1589,6 +1879,12 @@ impl App {
                 FinderItem::EditingStyle(Keymap::Standard),
                 FinderItem::EditingStyle(Keymap::Vim),
             ])),
+            FinderKind::Theme => Some(Ok((0..crate::theme::THEMES.len())
+                .map(|index| FinderItem::Theme {
+                    index,
+                    saved: index == crate::theme::index(),
+                })
+                .collect())),
             _ => None,
         };
         if let Some(loaded) = global_items {
@@ -1620,7 +1916,10 @@ impl App {
                 .storage
                 .history(database_name, 1_000)
                 .map(|items| items.into_iter().map(FinderItem::History).collect()),
-            FinderKind::Commands | FinderKind::Connections | FinderKind::EditingStyle => {
+            FinderKind::Commands
+            | FinderKind::Connections
+            | FinderKind::EditingStyle
+            | FinderKind::Theme => {
                 unreachable!("handled above")
             }
             FinderKind::Tables => Ok::<Vec<_>, anyhow::Error>(
@@ -1655,8 +1954,17 @@ impl App {
                 'j' => viewer.scroll = viewer.scroll.saturating_add(1),
                 'k' => viewer.scroll = viewer.scroll.saturating_sub(1),
                 'y' => {
-                    let raw = viewer.raw.clone();
+                    let raw = results::display(&viewer.raw).to_owned();
                     self.finish_yank(&raw, "cell");
+                }
+                'f' if viewer.plan.is_some() => {
+                    let fixes = viewer.plan.as_ref().map(crate::plan::PlanReport::fixes);
+                    match fixes {
+                        Some(fixes) if !fixes.is_empty() => {
+                            self.finish_yank(&fixes.join("\n"), "suggested fixes")
+                        }
+                        _ => self.status_message = Some("This plan has no suggested fixes".into()),
+                    }
                 }
                 'q' => self.cell_viewer = None,
                 _ => {}
@@ -1682,6 +1990,20 @@ impl App {
             dialog.input.push(character);
         } else if let Some(finder) = &mut self.finder {
             finder.input.push(character);
+            finder.selected = 0;
+        }
+    }
+
+    fn overlay_clear(&mut self) {
+        if self.result_filter_editing {
+            self.result_filter.clear();
+            self.apply_result_view();
+        } else if let Some(prompt) = &mut self.password_prompt {
+            prompt.input.clear();
+        } else if let Some(dialog) = &mut self.save_dialog {
+            dialog.input.clear();
+        } else if let Some(finder) = &mut self.finder {
+            finder.input.clear();
             finder.selected = 0;
         }
     }
@@ -1799,6 +2121,15 @@ impl App {
             FinderItem::Table { schema, table } => self.inspect_table(schema, table).await,
             FinderItem::Command(command) => Box::pin(self.update(command.action)).await,
             FinderItem::Connection(connection) => self.connect(connection.connection).await,
+            FinderItem::Theme { index, .. } => {
+                self.theme_before = None;
+                crate::theme::set(index);
+                let name = crate::theme::THEMES[index].name;
+                self.status_message = Some(match self.storage.set_setting("ui.theme", name) {
+                    Ok(()) => format!("Theme: {name}"),
+                    Err(error) => format!("Theme: {name} (not saved: {error})"),
+                });
+            }
             FinderItem::EditingStyle(keymap) => {
                 self.set_keymap(keymap);
                 if self.connection == ConnectionState::Disconnected
@@ -1807,6 +2138,24 @@ impl App {
                     self.open_finder(FinderKind::Connections);
                 }
             }
+        }
+    }
+
+    /// While the theme picker is open, the selected theme is drawn live.
+    fn preview_theme(&mut self) {
+        let Some(finder) = self
+            .finder
+            .as_ref()
+            .filter(|finder| finder.kind == FinderKind::Theme)
+        else {
+            return;
+        };
+        let matches = self.finder_matches();
+        if let Some(FinderItem::Theme { index, .. }) = matches
+            .get(finder.selected)
+            .and_then(|position| finder.items.get(*position))
+        {
+            crate::theme::set(*index);
         }
     }
 
@@ -1944,33 +2293,19 @@ impl App {
     }
 
     fn backspace(&mut self) {
-        if let Some((index, _)) = self.query[..self.cursor].char_indices().next_back() {
-            self.query.drain(index..self.cursor);
+        if let Some((index, character)) = self.query[..self.cursor].char_indices().next_back() {
+            // Deleting an opener of an empty pair, `(|)`, removes its closer too.
+            let next = self.query[self.cursor..].chars().next();
+            let end = match (character, next) {
+                ('(', Some(')')) | ('[', Some(']')) | ('\'', Some('\'')) | ('"', Some('"')) => {
+                    self.cursor + 1
+                }
+                _ => self.cursor,
+            };
+            self.query.drain(index..end);
             self.cursor = index;
             self.completion_index = 0;
         }
-    }
-
-    fn delete_current_line(&mut self) {
-        let line_start = self.query[..self.cursor]
-            .rfind('\n')
-            .map_or(0, |position| position + 1);
-        let line_end = self.query[self.cursor..]
-            .find('\n')
-            .map(|offset| self.cursor + offset + 1)
-            .unwrap_or(self.query.len());
-        if line_start == 0 && line_end == self.query.len() {
-            self.query.clear();
-            self.cursor = 0;
-        } else if line_end == self.query.len() {
-            let delete_start = line_start.saturating_sub(1);
-            self.query.drain(delete_start..line_end);
-            self.cursor = delete_start;
-        } else {
-            self.query.drain(line_start..line_end);
-            self.cursor = line_start.min(self.query.len());
-        }
-        self.completion_index = 0;
     }
 
     fn line_start(&self) -> usize {
@@ -2040,10 +2375,305 @@ impl App {
         }
     }
 
+    /// Types `character`: closes brackets and quotes, and types over a closer that is already
+    /// there, so `(` then `)` gives `()` with the cursor after it.
+    fn insert_typed(&mut self, character: char) {
+        let previous = self.query[..self.cursor].chars().next_back();
+        let next = self.query[self.cursor..].chars().next();
+        if matches!(character, ')' | ']' | '\'' | '"') && next == Some(character) {
+            self.cursor += 1;
+            return;
+        }
+        self.query.insert(self.cursor, character);
+        self.cursor += character.len_utf8();
+        let free_after = next.is_none_or(|next| next.is_whitespace() || ")],;".contains(next));
+        let closer = match character {
+            '(' if free_after => Some(')'),
+            '[' if free_after => Some(']'),
+            // Not after a word: `O'Reilly` and `E'…` stay as typed.
+            '\'' | '"' if free_after && previous.is_none_or(|previous| !is_word(previous)) => {
+                Some(character)
+            }
+            _ => None,
+        };
+        if let Some(closer) = closer {
+            self.query.insert(self.cursor, closer);
+        }
+    }
+
+    /// The indentation for a line opened below the cursor's line: the same, plus one level
+    /// after an opening bracket.
+    fn indent_for_new_line(&self) -> String {
+        let line_start = self.line_start();
+        let mut indent = leading_whitespace(&self.query[line_start..]).to_owned();
+        if self.query[line_start..self.cursor]
+            .trim_end()
+            .ends_with('(')
+        {
+            indent.push_str("    ");
+        }
+        indent
+    }
+
+    /// Comments out the cursor's line (or the selected lines) with `-- `, or uncomments them
+    /// when every non-blank one is already commented.
+    fn toggle_comment(&mut self) {
+        let (from, to) = self
+            .visual_selection_range()
+            .map_or((self.cursor, self.cursor), |range| {
+                (range.start, range.end.saturating_sub(1).max(range.start))
+            });
+        let start = self.query[..from]
+            .rfind('\n')
+            .map_or(0, |position| position + 1);
+        let end = self.query[to..]
+            .find('\n')
+            .map_or(self.query.len(), |offset| to + offset);
+        let block = &self.query[start..end];
+        let lines = block.split('\n').collect::<Vec<_>>();
+        let filled = lines.iter().filter(|line| !line.trim().is_empty());
+        let uncomment = filled.clone().count() > 0
+            && filled
+                .clone()
+                .all(|line| line.trim_start().starts_with("--"));
+        let indent = filled
+            .map(|line| leading_whitespace(line).len())
+            .min()
+            .unwrap_or(0);
+        let mut cursor_shift: isize = 0;
+        let cursor_line = self.query[start..self.cursor.max(start)]
+            .matches('\n')
+            .count();
+        let changed = lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                let (new, shift) = if line.trim().is_empty() {
+                    ((*line).to_owned(), 0)
+                } else if uncomment {
+                    let at = leading_whitespace(line).len();
+                    let rest = &line[at + 2..];
+                    let removed = if rest.starts_with(' ') { 3 } else { 2 };
+                    (
+                        format!("{}{}", &line[..at], &line[at + removed..]),
+                        -(removed as isize),
+                    )
+                } else {
+                    (format!("{}-- {}", &line[..indent], &line[indent..]), 3)
+                };
+                if index == cursor_line {
+                    cursor_shift = shift;
+                }
+                new
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.query.replace_range(start..end, &changed);
+        let line_start = self.line_start_at(self.cursor.min(self.query.len()));
+        self.cursor = (self.cursor as isize + cursor_shift)
+            .max(line_start as isize)
+            .min(self.query.len() as isize) as usize;
+        while !self.query.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
+        self.visual_anchor = None;
+        if self.mode == Mode::Visual {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    /// The byte range a motion covers from the cursor, and whether it is whole lines.
+    fn motion_range(&mut self, operator: Operator, motion: Motion) -> Option<(usize, usize, bool)> {
+        let cursor = self.cursor;
+        let (line_start, line_end) = (self.line_start(), self.line_end());
+        let jump = |app: &mut Self, step: fn(&mut Self)| {
+            step(app);
+            std::mem::replace(&mut app.cursor, cursor)
+        };
+        let range = match motion {
+            Motion::Line => (line_start, line_end, true),
+            Motion::ToEnd => (line_start, self.query.len(), true),
+            Motion::ToStart => (0, line_end, true),
+            Motion::LineEnd => (cursor, line_end, false),
+            Motion::LineStart => (line_start, cursor, false),
+            Motion::WordBackward => (jump(self, Self::move_word_backward), cursor, false),
+            // Like vim, `cw` changes to the end of the word rather than eating the space after.
+            Motion::WordEnd => (cursor, jump(self, Self::move_word_end).max(cursor), false),
+            Motion::WordForward if operator == Operator::Change => {
+                (cursor, jump(self, Self::move_word_end).max(cursor), false)
+            }
+            Motion::WordForward => {
+                let end = jump(self, Self::move_word_forward);
+                // `dw` on a line's last word stops at the line end instead of joining lines.
+                let end = if cursor < line_end {
+                    end.min(line_end)
+                } else {
+                    end
+                };
+                (cursor, end, false)
+            }
+            Motion::InnerWord | Motion::AWord => {
+                let (mut start, mut end) = word_around(&self.query, cursor, line_start, line_end);
+                if motion == Motion::AWord {
+                    let after = self.query[end..line_end]
+                        .find(|character: char| character != ' ')
+                        .map_or(line_end, |offset| end + offset);
+                    if after > end {
+                        end = after;
+                    } else {
+                        start =
+                            self.query[line_start..start].trim_end_matches(' ').len() + line_start;
+                    }
+                }
+                (start, end, false)
+            }
+        };
+        (range.0 < range.1 || range.2).then_some(range)
+    }
+
+    /// Applies a vim operator: delete, change, or yank over `motion`, filling the register.
+    fn operate(&mut self, operator: Operator, motion: Motion) {
+        let Some((start, end, linewise)) = self.motion_range(operator, motion) else {
+            return;
+        };
+        let text = &self.query[start..end];
+        let lines = text.matches('\n').count() + 1;
+        self.register = Some((
+            if linewise {
+                format!("{text}\n")
+            } else {
+                text.to_owned()
+            },
+            linewise,
+        ));
+        match operator {
+            Operator::Yank => {
+                let copied = self
+                    .register
+                    .clone()
+                    .map(|(text, _)| text)
+                    .unwrap_or_default();
+                if matches!(
+                    motion,
+                    Motion::WordBackward | Motion::LineStart | Motion::ToStart
+                ) {
+                    self.cursor = start;
+                }
+                self.finish_yank(
+                    &copied,
+                    &if linewise {
+                        format!("{lines} line{}", if lines == 1 { "" } else { "s" })
+                    } else {
+                        "text".into()
+                    },
+                );
+            }
+            Operator::Delete if linewise => {
+                self.record_edit();
+                // Take the line break too: the one after, or for the last line the one before.
+                let (from, to) = if end < self.query.len() {
+                    (start, end + 1)
+                } else {
+                    (start.saturating_sub(1), end)
+                };
+                self.query.drain(from..to);
+                self.cursor = from.min(self.query.len());
+                if from > 0 && from == self.query.len() {
+                    self.cursor = self.line_start_at(from);
+                }
+                let line_start = self.line_start_at(self.cursor);
+                self.cursor = line_start + leading_whitespace(&self.query[line_start..]).len();
+            }
+            Operator::Delete => {
+                self.record_edit();
+                self.query.drain(start..end);
+                self.cursor = start;
+            }
+            Operator::Change => {
+                self.record_edit();
+                let indent = if linewise {
+                    leading_whitespace(&self.query[start..]).to_owned()
+                } else {
+                    String::new()
+                };
+                self.query.replace_range(start..end, &indent);
+                self.cursor = start + indent.len();
+                self.focus = Focus::Editor;
+                self.mode = Mode::Insert;
+            }
+        }
+        self.completion_index = 0;
+    }
+
+    /// `p` / `P`: puts the register after or before the cursor (below or above for lines).
+    fn paste_register(&mut self, after: bool) {
+        let Some((text, linewise)) = self.register.clone() else {
+            self.status_message =
+                Some("Nothing to paste yet · yank with yy, yw, or y in VISUAL".into());
+            return;
+        };
+        self.record_edit();
+        if linewise {
+            let body = text.strip_suffix('\n').unwrap_or(&text);
+            if after {
+                let at = self.line_end();
+                self.query.insert_str(at, &format!("\n{body}"));
+                self.cursor = at + 1;
+            } else {
+                let at = self.line_start();
+                self.query.insert_str(at, &format!("{body}\n"));
+                self.cursor = at;
+            }
+            self.cursor += leading_whitespace(&self.query[self.cursor..]).len();
+        } else {
+            let at = match self.query[self.cursor..].chars().next() {
+                Some(character) if after && character != '\n' => self.cursor + character.len_utf8(),
+                _ => self.cursor,
+            };
+            self.query.insert_str(at, &text);
+            // The cursor rests on the last pasted character.
+            self.cursor = at + text.len();
+            if let Some((index, _)) = self.query[..self.cursor].char_indices().next_back() {
+                self.cursor = index.max(at);
+            }
+        }
+        self.completion_index = 0;
+    }
+
+    /// Reformats the statement under the cursor with consistent line breaks and indentation.
+    fn format_statement(&mut self) {
+        let statement = crate::sql::statement::current(&self.query, self.cursor);
+        if statement.is_empty() {
+            self.status_message = Some("No statement under the cursor to format".into());
+            return;
+        }
+        let start = (statement.as_ptr() as usize) - (self.query.as_ptr() as usize);
+        let end = start + statement.len();
+        match crate::sql::format::statement(statement) {
+            Ok(formatted) => {
+                if formatted != statement {
+                    self.record_edit();
+                    self.query.replace_range(start..end, &formatted);
+                }
+                self.cursor = start;
+                self.status_message = Some("Formatted the statement".into());
+            }
+            Err(reason) => self.status_message = Some(format!("Not formatted: {reason}")),
+        }
+    }
+
+    fn line_start_at(&self, position: usize) -> usize {
+        self.query[..position]
+            .rfind('\n')
+            .map_or(0, |found| found + 1)
+    }
+
     fn move_vertical(&mut self, direction: i32) {
         let before = &self.query[..self.cursor];
         let line_start = before.rfind('\n').map_or(0, |position| position + 1);
-        let column = before[line_start..].chars().count();
+        let column = *self
+            .preferred_column
+            .get_or_insert_with(|| before[line_start..].chars().count());
 
         if direction < 0 {
             if line_start == 0 {
@@ -2137,6 +2767,7 @@ impl App {
             return;
         };
         self.record_edit();
+        self.register = Some((self.query[range.clone()].to_owned(), false));
         self.query.replace_range(range.clone(), "");
         self.cursor = range.start.min(self.query.len());
         self.mode = Mode::Normal;
@@ -2152,6 +2783,7 @@ impl App {
             return;
         };
         let value = self.query[range.clone()].to_owned();
+        self.register = Some((value.clone(), false));
         self.cursor = range.start;
         self.mode = Mode::Normal;
         self.visual_anchor = None;
@@ -2168,11 +2800,83 @@ impl App {
         self.result_column = 0;
         self.query_running = true;
         self.focus = Focus::Results;
-        self.running_statement = Some(statement.clone());
+        self.running_statement = Some(statement.trim().to_owned());
         if self.database.execute(statement).await.is_err() {
             self.query_running = false;
             self.running_statement = None;
             self.error = Some("database worker is unavailable".into());
+        }
+    }
+
+    /// Plans the statement under the cursor and shows a readable report with findings.
+    /// `analyze` also runs it, so it is allowed only for statements that just read.
+    async fn explain(&mut self, analyze: bool) {
+        let statement = crate::sql::statement::current(&self.query, self.cursor).trim();
+        if self.connection != ConnectionState::Connected {
+            self.error = Some("connect to PostgreSQL before explaining a query".into());
+        } else if self.query_running {
+            self.error = Some("a query is already running".into());
+        } else if statement.is_empty() {
+            self.error = Some("no SQL statement under the cursor".into());
+        } else if analyze && !crate::sql::statement::only_reads(statement) {
+            self.error = Some(
+                "EXPLAIN ANALYZE executes the statement, so Mantra only runs it for reads \
+                 — use F7 to plan a write without running it"
+                    .into(),
+            );
+            self.focus = Focus::Results;
+        } else {
+            // Plain EXPLAIN only plans; it never runs the statement, so writes are safe.
+            let explain = format!(
+                "EXPLAIN (FORMAT JSON, VERBOSE{}) {}",
+                if analyze { ", ANALYZE, BUFFERS" } else { "" },
+                at_buffer_position(&self.query, self.cursor).trim_start()
+            );
+            self.execute_statement(explain).await;
+            self.explaining = self.query_running;
+        }
+    }
+
+    /// Runs a psql-style backslash command such as `\dt` or `\d users`.
+    async fn run_meta_command(
+        &mut self,
+        typed: &str,
+        meta: Result<crate::sql::meta::Meta, String>,
+    ) {
+        use crate::sql::meta::Meta;
+        match meta {
+            Ok(Meta::Sql(sql)) => {
+                self.execute_statement(sql).await;
+                // History shows what was typed, not the generated catalog query.
+                if self.running_statement.is_some() {
+                    self.running_statement = Some(typed.lines().next().unwrap_or(typed).into());
+                }
+            }
+            Ok(Meta::Describe { schema, table }) => {
+                let schema = schema.or_else(|| {
+                    self.catalog
+                        .schemas
+                        .iter()
+                        .find(|candidate| {
+                            candidate.tables.contains(&table) || candidate.views.contains(&table)
+                        })
+                        .map(|candidate| candidate.name.clone())
+                });
+                match schema {
+                    Some(schema) => self.inspect_table(schema, table).await,
+                    None => {
+                        self.error = Some(format!("Did not find a relation named \"{table}\""));
+                        self.focus = Focus::Results;
+                    }
+                }
+            }
+            Ok(Meta::Quit) => self.should_quit = true,
+            Err(message) => {
+                self.inspector = None;
+                self.result = None;
+                self.error = Some(message);
+                self.focus = Focus::Results;
+            }
         }
     }
 
@@ -2243,7 +2947,42 @@ impl App {
         Ok((source, row))
     }
 
+    /// A plan report is one document, so every result copy key copies all of it.
+    fn yank_report(&mut self) -> bool {
+        let Some(report) = &self.result_report else {
+            return false;
+        };
+        if self.error.is_some() || self.inspector.is_some() {
+            return false;
+        }
+        let text = report.text().join("\n");
+        self.finish_yank(&text, "query plan report");
+        true
+    }
+
+    /// Opens the formatted window for a plan report shown in the result grid.
+    fn open_report_viewer(&mut self) -> bool {
+        let Some(report) = &self.result_report else {
+            return false;
+        };
+        if self.inspector.is_some() {
+            return false;
+        }
+        let text = report.text().join("\n");
+        self.cell_viewer = Some(CellViewer {
+            title: "Query plan".into(),
+            raw: text.clone(),
+            value: text,
+            scroll: 0,
+            plan: Some(report.clone()),
+        });
+        true
+    }
+
     fn yank_result_cell(&mut self) {
+        if self.yank_report() {
+            return;
+        }
         if let Some(error) = self.error.clone() {
             self.finish_yank(&error, "PostgreSQL error");
             return;
@@ -2258,7 +2997,7 @@ impl App {
             .as_ref()
             .and_then(|result| result.rows.get(self.result_row))
             .and_then(|row| row.get(self.result_column))
-            .cloned()
+            .map(|cell| results::display(cell).to_owned())
         else {
             self.status_message = Some("No result cell to copy".into());
             return;
@@ -2267,6 +3006,9 @@ impl App {
     }
 
     fn yank_result_row(&mut self) {
+        if self.yank_report() {
+            return;
+        }
         if let Some(error) = self.error.clone() {
             self.finish_yank(&error, "PostgreSQL error");
             return;
@@ -2287,13 +3029,21 @@ impl App {
             self.status_message = Some("No result row to copy".into());
             return;
         };
-        let value = row.join("\t");
+        let value = row
+            .iter()
+            .map(|cell| results::display(cell))
+            .collect::<Vec<_>>()
+            .join("\t");
         self.finish_yank(&value, "row as TSV");
     }
 
     fn yank_table_ai_prompt(&mut self) {
+        if self.yank_report() {
+            return;
+        }
         let Some(details) = &self.inspector else {
-            self.status_message = Some("Open a table in Table Inspector before using ya".into());
+            // Outside the Table Inspector, `ya` copies every visible row.
+            self.export_results(ExportFormat::Tsv, ExportTarget::Clipboard);
             return;
         };
         let value = table_ai_prompt(details);
@@ -2301,6 +3051,82 @@ impl App {
             &value,
             &format!("{}.{} AI schema prompt", details.schema, details.name),
         );
+    }
+
+    fn yank_result_column(&mut self) {
+        if self.yank_report() {
+            return;
+        }
+        let Some(result) = self.result.as_ref().filter(|_| self.inspector.is_none()) else {
+            self.status_message = Some("No result column to copy".into());
+            return;
+        };
+        let Some(name) = result.columns.get(self.result_column).cloned() else {
+            self.status_message = Some("No result column to copy".into());
+            return;
+        };
+        let values = result
+            .rows
+            .iter()
+            .filter_map(|row| row.get(self.result_column))
+            .map(|cell| results::display(cell))
+            .collect::<Vec<_>>();
+        let count = values.len();
+        let value = values.join("\n");
+        self.finish_yank(&value, &format!("{name} column ({count} values)"));
+    }
+
+    /// Shows the selected row as one `column: value` line per column, for wide tables.
+    fn open_record_viewer(&mut self) {
+        if self.open_report_viewer() {
+            return;
+        }
+        if self.inspector.is_some() {
+            return;
+        }
+        let Some(result) = &self.result else {
+            return;
+        };
+        let Some(row) = result.rows.get(self.result_row) else {
+            return;
+        };
+        let width = result
+            .columns
+            .iter()
+            .map(|column| column.chars().count())
+            .max()
+            .unwrap_or(0);
+        let value = result
+            .columns
+            .iter()
+            .zip(row)
+            .map(|(column, cell)| {
+                let cell = results::on_screen(cell).replace('\n', "\n  ");
+                format!("{column:>width$} │ {cell}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.cell_viewer = Some(CellViewer {
+            title: format!("Row {} of {}", self.result_row + 1, result.rows.len()),
+            raw: value.clone(),
+            value,
+            scroll: 0,
+            plan: None,
+        });
+    }
+
+    /// Replaces the result grid with a fresh, unsorted, unfiltered result.
+    fn show_result(&mut self, result: QueryResult) {
+        self.result_all_rows = result.rows.clone();
+        self.result_total_rows = result.rows.len();
+        self.result_sort = None;
+        self.result_filter.clear();
+        self.result_filter_editing = false;
+        self.result = Some(result);
+        self.result_report = None;
+        self.result_row = 0;
+        self.result_column = 0;
+        self.error = None;
     }
 
     /// Re-derives the visible rows from the unfiltered result.
@@ -2341,6 +3167,9 @@ impl App {
     }
 
     fn open_cell_viewer(&mut self) {
+        if self.open_report_viewer() {
+            return;
+        }
         if self.inspector.is_some() {
             return;
         }
@@ -2361,6 +3190,7 @@ impl App {
             value: results::readable(value),
             raw: value.clone(),
             scroll: 0,
+            plan: None,
         });
     }
 
@@ -2490,7 +3320,7 @@ fn primary_key_predicate(
             let value = row
                 .get(key.result_index)
                 .ok_or_else(|| format!("Primary-key column '{}' is unavailable", key.name))?;
-            if value == "NULL" {
+            if value == results::NULL {
                 return Err(format!("Primary-key column '{}' is NULL", key.name));
             }
             Ok(format!(
@@ -2529,13 +3359,30 @@ fn palette_commands(keymap: Keymap) -> Vec<PaletteCommand> {
     vec![
         command(
             "Run statement under cursor",
-            "Ctrl-Enter · Space r",
+            pick("Ctrl-Enter · F5", "Ctrl-Enter · F5 · Space r"),
             Action::RunQuery,
         ),
         command(
             "Run whole buffer in one transaction",
-            "Ctrl-Shift-Enter · Space R",
+            pick("Ctrl-Shift-Enter · F6", "Ctrl-Shift-Enter · F6 · Space R"),
             Action::RunBufferTransaction,
+        ),
+        command(
+            "Explain query plan for statement under cursor",
+            pick("F7", "F7 · Space x"),
+            Action::ExplainQuery,
+        ),
+        command(
+            "Explain ANALYZE: run the read-only statement and compare estimates",
+            "Space X",
+            Action::ExplainAnalyzeQuery,
+        ),
+        command("Theme…", "Space t", Action::OpenThemePicker),
+        command("Format statement", "Space F", Action::FormatStatement),
+        command(
+            "Database health check: missing indexes, bloat, slow queries",
+            "Space d h · \\health",
+            Action::HealthCheck,
         ),
         command("Cancel running query", "Ctrl-C", Action::CancelQuery),
         command("Connect to a database…", "Space C", Action::OpenConnections),
@@ -2552,7 +3399,7 @@ fn palette_commands(keymap: Keymap) -> Vec<PaletteCommand> {
         ),
         command(
             "Close query tab",
-            pick("Ctrl-W", "Space b d"),
+            pick("Ctrl-W", "Ctrl-W · Space b d"),
             Action::RequestCloseQueryTab,
         ),
         command(
@@ -2621,13 +3468,25 @@ fn palette_commands(keymap: Keymap) -> Vec<PaletteCommand> {
         command("Sort results by selected column", "s", Action::SortResults),
         command("Filter result rows", "/", Action::StartResultFilter),
         command("View full cell value", "Enter", Action::ViewResultCell),
+        command(
+            "View selected row as a record",
+            "r",
+            Action::ViewResultRecord,
+        ),
+        command("Copy selected column", "yc", Action::YankResultColumn),
+        command(
+            "Copy all visible rows as TSV",
+            "ya",
+            Action::YankTableAiPrompt,
+        ),
         command("Undo", pick("Ctrl-Z", "u"), Action::Undo),
         command("Redo", pick("Ctrl-Y", "Ctrl-R"), Action::Redo),
         command(
+            // Both style names appear in either label, so searching "vim" always finds it.
             if vim {
-                "Switch to standard editing (type right away)"
+                "Editing style: vim → switch to standard (settings, keymap)"
             } else {
-                "Switch to vim editing (modal)"
+                "Editing style: standard → switch to vim (settings, keymap)"
             },
             "",
             Action::ToggleKeymap,
@@ -2642,7 +3501,7 @@ fn quote_identifier(identifier: &str) -> String {
 }
 
 fn sql_value(value: &str) -> String {
-    if value == "NULL" {
+    if value == results::NULL {
         "NULL".into()
     } else {
         format!("'{}'", value.replace('\'', "''"))
@@ -2697,6 +3556,11 @@ fn statement_starts_with_any(sql: &str, keywords: &[&str]) -> bool {
 }
 
 fn copy_to_clipboard(value: &str) -> Result<(), String> {
+    // Over SSH the local clipboard tools would copy on the server, not on your machine.
+    if std::env::var_os("SSH_TTY").is_some() || std::env::var_os("SSH_CONNECTION").is_some() {
+        return copy_with_osc52(value);
+    }
+
     #[cfg(target_os = "macos")]
     if pipe_to_command("pbcopy", &[], value).is_ok() {
         return Ok(());
@@ -2713,7 +3577,33 @@ fn copy_to_clipboard(value: &str) -> Result<(), String> {
         }
     }
 
-    Err("install pbcopy, wl-copy, xclip, or xsel".into())
+    copy_with_osc52(value)
+}
+
+/// Asks the terminal itself to set the clipboard (OSC 52): works over SSH and in tmux.
+fn copy_with_osc52(value: &str) -> Result<(), String> {
+    let mut stdout = std::io::stdout().lock();
+    write!(stdout, "\x1b]52;c;{}\x07", base64(value.as_bytes()))
+        .and_then(|()| stdout.flush())
+        .map_err(|error| error.to_string())
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0_u32, |n, (index, byte)| {
+            n | u32::from(*byte) << (16 - 8 * index)
+        });
+        for index in 0..4 {
+            out.push(if index <= chunk.len() {
+                ALPHABET[(n >> (18 - 6 * index) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
 }
 
 fn pipe_to_command(program: &str, arguments: &[&str], value: &str) -> Result<(), String> {
@@ -2785,6 +3675,71 @@ fn byte_at_column(line: &str, offset: usize, column: usize) -> usize {
             .map_or(line.len(), |(index, _)| index)
 }
 
+/// The run around `cursor` within its line: word characters, spaces, or other symbols.
+fn word_around(text: &str, cursor: usize, line_start: usize, line_end: usize) -> (usize, usize) {
+    let Some(at) = text[cursor..line_end].chars().next() else {
+        return (cursor, cursor);
+    };
+    let class = |character: char| {
+        if is_word(character) {
+            0
+        } else if character == ' ' || character == '\t' {
+            1
+        } else {
+            2
+        }
+    };
+    let kind = class(at);
+    let start = text[line_start..cursor]
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| class(*character) == kind)
+        .last()
+        .map_or(cursor, |(index, _)| line_start + index);
+    let end = text[cursor..line_end]
+        .char_indices()
+        .find(|(_, character)| class(*character) != kind)
+        .map_or(line_end, |(index, _)| cursor + index);
+    (start, end)
+}
+
+fn leading_whitespace(line: &str) -> &str {
+    let end = line
+        .find(|character: char| character != ' ' && character != '\t')
+        .unwrap_or(line.len());
+    let end = line[..end].find('\n').unwrap_or(end);
+    &line[..end]
+}
+
+/// Where deleting a word backwards stops: spaces, then a run of word characters or of
+/// punctuation; a newline is removed on its own.
+fn word_start_before(text: &str, cursor: usize) -> usize {
+    let mut characters = text[..cursor].char_indices().rev().peekable();
+    if let Some(&(index, '\n')) = characters.peek() {
+        return index;
+    }
+    let mut start = cursor;
+    while let Some(&(index, character)) = characters.peek() {
+        if character == ' ' || character == '\t' {
+            start = index;
+            characters.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(_, first)) = characters.peek() else {
+        return start;
+    };
+    let word = is_word(first);
+    for (index, character) in characters {
+        if character == '\n' || character.is_whitespace() || is_word(character) != word {
+            break;
+        }
+        start = index;
+    }
+    start
+}
+
 fn is_word(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
 }
@@ -2821,13 +3776,159 @@ mod tests {
         app.undo_stack.clear();
         app.redo_stack.clear();
 
-        app.update(Action::Insert('λ')).await;
-        app.update(Action::Insert('x')).await;
+        // Typing undoes a word at a time: "λx y" is two steps.
+        for character in "λx y".chars() {
+            app.update(Action::Insert(character)).await;
+        }
         app.update(Action::Undo).await;
-        assert_eq!((app.query.as_str(), app.cursor), ("λ", 2));
+        assert_eq!((app.query.as_str(), app.cursor), ("λx", 3));
+        app.update(Action::Undo).await;
+        assert_eq!((app.query.as_str(), app.cursor), ("", 0));
 
         app.update(Action::Redo).await;
         assert_eq!((app.query.as_str(), app.cursor), ("λx", 3));
+    }
+
+    #[tokio::test]
+    async fn typing_pairs_brackets_and_quotes_and_types_over_closers() {
+        let mut app = app();
+        app.query.clear();
+        app.cursor = 0;
+        for character in "count(".chars() {
+            app.update(Action::Insert(character)).await;
+        }
+        assert_eq!((app.query.as_str(), app.cursor), ("count()", 6));
+        app.update(Action::Insert('*')).await;
+        app.update(Action::Insert(')')).await;
+        assert_eq!((app.query.as_str(), app.cursor), ("count(*)", 8));
+
+        app.query = "WHERE a = ".into();
+        app.cursor = app.query.len();
+        app.update(Action::Insert('\'')).await;
+        assert_eq!(app.query, "WHERE a = ''");
+        app.update(Action::Backspace).await;
+        assert_eq!(app.query, "WHERE a = ");
+
+        app.query = "O".into();
+        app.cursor = 1;
+        app.update(Action::Insert('\'')).await;
+        assert_eq!(app.query, "O'", "no pair right after a word");
+    }
+
+    #[tokio::test]
+    async fn enter_keeps_indentation_and_indents_after_a_bracket() {
+        let mut app = app();
+        app.query = "    SELECT (".into();
+        app.cursor = app.query.len();
+        app.update(Action::AcceptCompletion).await;
+        assert_eq!(app.query, "    SELECT (\n        ");
+        app.query = "  a".into();
+        app.cursor = 3;
+        app.update(Action::AcceptCompletion).await;
+        assert_eq!((app.query.as_str(), app.cursor), ("  a\n  ", 6));
+    }
+
+    #[tokio::test]
+    async fn comments_toggle_and_words_delete_backwards() {
+        let mut app = app();
+        app.query = "SELECT 1;\n  SELECT 2;".into();
+        app.cursor = app.query.len();
+        app.update(Action::ToggleComment).await;
+        assert_eq!(app.query, "SELECT 1;\n  -- SELECT 2;");
+        assert_eq!(app.cursor, app.query.len());
+        app.update(Action::ToggleComment).await;
+        assert_eq!(app.query, "SELECT 1;\n  SELECT 2;");
+
+        app.query = "SELECT user_id".into();
+        app.cursor = app.query.len();
+        app.update(Action::DeleteWordBackward).await;
+        assert_eq!(app.query, "SELECT ");
+        app.update(Action::DeleteWordBackward).await;
+        assert_eq!(app.query, "");
+    }
+
+    #[tokio::test]
+    async fn vim_operators_fill_the_register_and_paste_puts_it_back() {
+        let mut app = app();
+        app.focus = Focus::Editor;
+        let operate = |operator, motion| Action::Operate(operator, motion);
+
+        app.query = "SELECT name FROM agents".into();
+        app.cursor = 8; // inside "name"
+        app.update(operate(Operator::Change, Motion::InnerWord))
+            .await;
+        assert_eq!(
+            (app.query.as_str(), app.mode),
+            ("SELECT  FROM agents", Mode::Insert)
+        );
+        assert_eq!(app.cursor, 7);
+        app.mode = Mode::Normal;
+
+        app.query = "SELECT id FROM agents".into();
+        app.cursor = 7;
+        app.update(operate(Operator::Delete, Motion::WordForward))
+            .await;
+        assert_eq!(app.query, "SELECT FROM agents");
+        app.update(Action::PasteBefore).await;
+        assert_eq!(app.query, "SELECT id FROM agents");
+
+        app.query = "a\nb\nc".into();
+        app.cursor = 2; // line "b"
+        app.update(operate(Operator::Yank, Motion::Line)).await;
+        app.update(Action::PasteAfter).await;
+        assert_eq!(app.query, "a\nb\nb\nc");
+        app.update(operate(Operator::Delete, Motion::ToEnd)).await;
+        assert_eq!(app.query, "a\nb");
+
+        app.query = "SELECT 1; -- note".into();
+        app.cursor = 7;
+        app.update(operate(Operator::Delete, Motion::LineEnd)).await;
+        assert_eq!(app.query, "SELECT ");
+
+        app.query = "x\ny\nz".into();
+        app.cursor = 4;
+        app.update(operate(Operator::Delete, Motion::ToStart)).await;
+        assert_eq!(app.query, "");
+    }
+
+    #[tokio::test]
+    async fn format_rewrites_only_the_statement_under_the_cursor() {
+        let mut app = app();
+        app.query = "select 1;\nselect id, name from agents where id = 1;".into();
+        app.cursor = app.query.len();
+        app.update(Action::FormatStatement).await;
+        assert!(
+            app.query.starts_with("select 1;\nSELECT\n"),
+            "{}",
+            app.query
+        );
+        assert!(app.query.ends_with(';'));
+        app.query = "select 1 -- keep".into();
+        app.cursor = 0;
+        app.update(Action::FormatStatement).await;
+        assert_eq!(app.query, "select 1 -- keep");
+        assert!(app.status_message.as_deref().unwrap().contains("comments"));
+    }
+
+    #[tokio::test]
+    async fn up_and_down_remember_the_column_across_short_lines() {
+        let mut app = app();
+        app.query = "SELECT id\n;\nFROM users".into();
+        app.cursor = 8;
+        app.update(Action::MoveDown).await;
+        assert_eq!(app.cursor, 11, "clamped to the short line");
+        app.update(Action::MoveDown).await;
+        assert_eq!(app.cursor, 20, "back to column 8");
+    }
+
+    #[tokio::test]
+    async fn pasted_windows_line_endings_and_tabs_are_normalized() {
+        let mut app = app();
+        app.focus = Focus::Editor;
+        app.query.clear();
+        app.cursor = 0;
+        app.update(Action::Paste("SELECT\r\n\t1;".into())).await;
+        assert_eq!(app.query, "SELECT\n    1;");
     }
 
     #[tokio::test]
@@ -3104,8 +4205,8 @@ mod tests {
         assert_eq!(finder.kind, FinderKind::Tables);
         assert_eq!(app.finder_matches().len(), 1);
         assert_eq!(
-            finder.items[app.finder_matches()[0]].label(),
-            "public.agents"
+            finder.items[app.finder_matches()[0]].search_text(),
+            "agents  public"
         );
     }
 
@@ -3178,7 +4279,8 @@ mod tests {
         assert_eq!(app.mode, Mode::Insert);
 
         app.mode = Mode::Normal;
-        app.update(Action::DeleteCurrentLine).await;
+        app.update(Action::Operate(Operator::Delete, Motion::Line))
+            .await;
         assert_eq!(app.query, "SELECT 1;\nSELECT 2;");
     }
 
@@ -3320,9 +4422,8 @@ mod tests {
         let file_path = saved.file_path.clone();
         app.open_saved_query_tab(saved);
 
+        // An unmodified saved tab closes without a confirmation.
         app.update(Action::RequestCloseQueryTab).await;
-        assert!(app.close_tab_dialog.is_some());
-        app.update(Action::OverlayInsert('y')).await;
 
         assert!(app.close_tab_dialog.is_none());
         assert!(std::path::Path::new(&file_path).exists());
@@ -3338,6 +4439,14 @@ mod tests {
                 .iter()
                 .all(|tab| tab.name.as_deref() != Some("Keep me"))
         );
+    }
+
+    #[test]
+    fn statements_keep_their_buffer_line_and_column_for_error_positions() {
+        let query = "SELECT 1;\n\nSELECT 2; select * from userss;";
+        let positioned = at_buffer_position(query, query.len());
+        assert_eq!(positioned, "\n\n          select * from userss;");
+        assert_eq!(at_buffer_position("SELECT 1;", 3), "SELECT 1;");
     }
 
     #[tokio::test]
@@ -3414,10 +4523,19 @@ mod tests {
                 tables: vec!["demo".into()],
                 ..crate::database::SchemaCatalog::default()
             }],
+            ..DatabaseCatalog::default()
         };
 
         app.handle_database_event(DatabaseEvent::TransactionFinished {
             elapsed: Duration::from_millis(15),
+            result: Some(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                elapsed: Duration::from_millis(1),
+                sources: Vec::new(),
+                command_status: Some("Statement completed".into()),
+            }),
+            statements: 2,
             completion_items: vec!["demo.id".into()],
             relation_items: vec!["demo".into()],
             catalog,
@@ -3426,8 +4544,8 @@ mod tests {
         assert!(!app.query_running);
         assert_eq!(app.catalog.schemas[0].tables, vec!["demo"]);
         assert_eq!(
-            app.result.as_ref().unwrap().rows[0][0],
-            "committed atomically"
+            app.result.as_ref().unwrap().command_status.as_deref(),
+            Some("Transaction committed · 2 statements · last: Statement completed")
         );
         assert_eq!(app.storage.history("project_db", 10).unwrap().len(), 1);
     }
@@ -3518,6 +4636,32 @@ mod tests {
         app.update(Action::ClickExplorerNode(explorer_index(&app, "Employees")))
             .await;
         assert_eq!(app.query_tabs.len(), tabs_before + 2);
+    }
+
+    #[tokio::test]
+    async fn theme_picker_previews_reverts_on_escape_and_saves_on_enter() {
+        let mut app = app();
+        crate::theme::set(0);
+        app.update(Action::OpenThemePicker).await;
+        app.update(Action::OverlayNext).await;
+        assert_eq!(crate::theme::index(), 1, "moving previews the theme");
+        app.update(Action::OverlayCancel).await;
+        assert_eq!(
+            crate::theme::index(),
+            0,
+            "Esc returns to the previous theme"
+        );
+        assert_eq!(app.storage.setting("ui.theme").unwrap(), None);
+
+        app.update(Action::OpenThemePicker).await;
+        app.update(Action::OverlayNext).await;
+        app.update(Action::OverlayAccept).await;
+        assert_eq!(crate::theme::index(), 1);
+        assert_eq!(
+            app.storage.setting("ui.theme").unwrap().as_deref(),
+            Some(crate::theme::THEMES[1].name)
+        );
+        crate::theme::set(0);
     }
 
     #[tokio::test]

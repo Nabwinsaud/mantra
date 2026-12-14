@@ -26,7 +26,6 @@ pub struct SavedConnection {
 
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
-    pub id: i64,
     pub sql: String,
     pub success: bool,
     pub duration_ms: Option<i64>,
@@ -41,23 +40,89 @@ pub struct Storage {
 }
 
 impl Storage {
-    pub fn open(project_root: &Path) -> Result<Self> {
-        let data_dir = dirs::data_local_dir()
-            .unwrap_or_else(|| project_root.join(".pgide"))
-            .join("pgide");
-        fs::create_dir_all(&data_dir).context("create Mantra data directory")?;
-        let queries_dir = project_root.join(".pgide").join("queries");
-        fs::create_dir_all(&queries_dir).context("create project query directory")?;
-        Self::from_connection(
-            Connection::open(data_dir.join("pgide.sqlite")).context("open Mantra storage")?,
+    /// One global store: saved queries, history, and tabs belong to a database, not to the
+    /// directory Mantra was started in. Query files live in `<data dir>/mantra/queries/<db>/`.
+    pub fn open() -> Result<Self> {
+        let base = dirs::data_local_dir()
+            .or_else(dirs::home_dir)
+            .context("find a data directory for Mantra")?;
+        let data_dir = base.join("mantra");
+        let renamed = move_legacy_data_dir(&base.join("pgide"), &data_dir)?;
+        let queries_dir = data_dir.join("queries");
+        fs::create_dir_all(&queries_dir).context("create Mantra query directory")?;
+        let storage = Self::from_connection(
+            Connection::open(data_dir.join("mantra.sqlite")).context("open Mantra storage")?,
             queries_dir,
-            project_root.to_string_lossy().into_owned(),
-        )
+            String::new(),
+        )?;
+        if renamed {
+            storage.connection.execute(
+                "UPDATE saved_queries SET file_path = replace(file_path, ?1, ?2)",
+                params![
+                    base.join("pgide").to_string_lossy(),
+                    data_dir.to_string_lossy()
+                ],
+            )?;
+        }
+        storage.adopt_workspace_queries()?;
+        Ok(storage)
+    }
+
+    /// Earlier versions scoped everything to the start directory and wrote files to
+    /// `<dir>/.pgide/queries`. Move those rows into the global store and copy their files into
+    /// the global query folder; the old files are left in place.
+    fn adopt_workspace_queries(&self) -> Result<()> {
+        let legacy = {
+            let mut statement = self.connection.prepare(
+                "SELECT id, name, sql, database_name, file_path FROM saved_queries
+                 WHERE workspace <> ?1 OR file_path NOT LIKE ?2",
+            )?;
+            let prefix = format!("{}%", self.queries_dir.to_string_lossy());
+            statement
+                .query_map(params![self.workspace, prefix], |row| {
+                    Ok(SavedQuery {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        sql: row.get(2)?,
+                        database_name: row.get(3)?,
+                        file_path: row.get(4)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for saved in legacy {
+            let saved = load_saved_file(saved);
+            let file_path = query_path(
+                &self.queries_dir,
+                &saved.database_name,
+                &saved.name,
+                saved.id,
+            )?;
+            atomic_write(&file_path, &saved.sql)?;
+            self.connection.execute(
+                "UPDATE saved_queries SET workspace=?1, file_path=?2 WHERE id=?3",
+                params![self.workspace, file_path.to_string_lossy(), saved.id],
+            )?;
+        }
+        self.connection.execute(
+            "UPDATE query_history SET workspace=?1 WHERE workspace <> ?1",
+            [&self.workspace],
+        )?;
+        self.connection.execute(
+            "UPDATE OR IGNORE open_query_tabs SET workspace=?1 WHERE workspace <> ?1",
+            [&self.workspace],
+        )?;
+        self.connection.execute(
+            "DELETE FROM open_query_tabs WHERE workspace <> ?1",
+            [&self.workspace],
+        )?;
+        Ok(())
     }
 
     #[cfg(test)]
     pub fn memory() -> Result<Self> {
-        let queries_dir = std::env::temp_dir().join(format!("pgide-test-{}", uuid::Uuid::new_v4()));
+        let queries_dir =
+            std::env::temp_dir().join(format!("mantra-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&queries_dir)?;
         let workspace = queries_dir.to_string_lossy().into_owned();
         Self::from_connection(Connection::open_in_memory()?, queries_dir, workspace)
@@ -206,7 +271,11 @@ impl Storage {
                 .optional()?
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
-                .unwrap_or_else(|| self.queries_dir.join(format!("{}-{id}.sql", slug(name))));
+                .filter(|path| path.starts_with(&self.queries_dir));
+            let file_path = match file_path {
+                Some(path) => path,
+                None => query_path(&self.queries_dir, database_name, name, id)?,
+            };
             transaction.execute(
                 "UPDATE saved_queries SET workspace=?1, database_name=?2, name=?3, sql=?4,
                  file_path=?5, updated_at=CURRENT_TIMESTAMP WHERE id=?6",
@@ -227,7 +296,7 @@ impl Storage {
                 params![self.workspace, database_name, name, sql],
             )?;
             let id = transaction.last_insert_rowid();
-            let file_path = self.queries_dir.join(format!("{}-{id}.sql", slug(name)));
+            let file_path = query_path(&self.queries_dir, database_name, name, id)?;
             transaction.execute(
                 "UPDATE saved_queries SET file_path=?1 WHERE id=?2",
                 params![file_path.to_string_lossy(), id],
@@ -299,7 +368,6 @@ impl Storage {
             params![self.workspace, database_name, limit as i64],
             |row| {
                 Ok(HistoryEntry {
-                    id: row.get(0)?,
                     sql: row.get(1)?,
                     success: row.get(2)?,
                     duration_ms: row.get(3)?,
@@ -361,6 +429,37 @@ impl Storage {
             .map(|(saved, active)| (load_saved_file(saved), active))
             .collect())
     }
+}
+
+/// Before the rename, data lived in `<data dir>/pgide/pgide.sqlite`. Move the database (with
+/// its WAL files) and the query folder to the Mantra names once, when Mantra has no database
+/// yet. The `mantra` folder itself may already exist: the log file is written there first.
+fn move_legacy_data_dir(legacy: &Path, data_dir: &Path) -> Result<bool> {
+    if data_dir.join("mantra.sqlite").exists() || !legacy.join("pgide.sqlite").exists() {
+        return Ok(false);
+    }
+    fs::create_dir_all(data_dir).context("create the Mantra data folder")?;
+    for suffix in ["", "-wal", "-shm"] {
+        let old = legacy.join(format!("pgide.sqlite{suffix}"));
+        if old.exists() {
+            fs::rename(&old, data_dir.join(format!("mantra.sqlite{suffix}")))
+                .context("move the pgide database to mantra")?;
+        }
+    }
+    let queries = legacy.join("queries");
+    if queries.exists() && !data_dir.join("queries").exists() {
+        fs::rename(&queries, data_dir.join("queries")).context("move the pgide query folder")?;
+    }
+    // Leaves the old folder only if something unexpected is still in it.
+    let _ = fs::remove_dir(legacy);
+    Ok(true)
+}
+
+/// `<queries dir>/<database>/<name>-<id>.sql`, creating the database folder.
+fn query_path(queries_dir: &Path, database_name: &str, name: &str, id: i64) -> Result<PathBuf> {
+    let folder = queries_dir.join(slug(database_name));
+    fs::create_dir_all(&folder).context("create the database query folder")?;
+    Ok(folder.join(format!("{}-{id}.sql", slug(name))))
 }
 
 fn load_saved_file(mut saved: SavedQuery) -> SavedQuery {
@@ -482,32 +581,76 @@ mod tests {
     }
 
     #[test]
-    fn saved_queries_are_scoped_to_workspace() {
-        let root = std::env::temp_dir().join(format!("pgide-scope-{}", uuid::Uuid::new_v4()));
+    fn queries_from_any_start_directory_are_adopted_per_database() {
+        let root = std::env::temp_dir().join(format!("mantra-scope-{}", uuid::Uuid::new_v4()));
         let database = root.join("storage.sqlite");
-        let first_queries = root.join("first");
-        let second_queries = root.join("second");
-        fs::create_dir_all(&first_queries).unwrap();
-        fs::create_dir_all(&second_queries).unwrap();
-        let mut first = Storage::from_connection(
+        let old_project = root.join("project").join(".pgide").join("queries");
+        let global = root.join("global");
+        fs::create_dir_all(&old_project).unwrap();
+        fs::create_dir_all(&global).unwrap();
+        let mut old = Storage::from_connection(
             Connection::open(&database).unwrap(),
-            first_queries,
-            "workspace-one".into(),
+            old_project.clone(),
+            "/some/project".into(),
         )
         .unwrap();
-        let second = Storage::from_connection(
-            Connection::open(&database).unwrap(),
-            second_queries,
-            "workspace-two".into(),
-        )
-        .unwrap();
-
-        first
-            .save_query(None, "app", "Only here", "SELECT 1;")
+        let saved = old.save_query(None, "app", "Old one", "SELECT 1;").unwrap();
+        old.save_query(None, "other", "Elsewhere", "SELECT 2;")
             .unwrap();
+        fs::write(&saved.file_path, "SELECT 'edited on disk';").unwrap();
 
-        assert_eq!(first.saved_queries("app").unwrap().len(), 1);
-        assert!(second.saved_queries("app").unwrap().is_empty());
+        let mut global_store = Storage::from_connection(
+            Connection::open(&database).unwrap(),
+            global.clone(),
+            "".into(),
+        )
+        .unwrap();
+        global_store.adopt_workspace_queries().unwrap();
+
+        let app = global_store.saved_queries("app").unwrap();
+        assert_eq!(app.len(), 1, "other databases' queries stay hidden");
+        assert_eq!(app[0].sql, "SELECT 'edited on disk';");
+        assert!(
+            app[0]
+                .file_path
+                .starts_with(global.join("app").to_str().unwrap())
+        );
+        assert!(Path::new(&saved.file_path).exists(), "old files are kept");
+
+        let new = global_store
+            .save_query(None, "app", "New one", "SELECT 3;")
+            .unwrap();
+        assert!(
+            new.file_path
+                .starts_with(global.join("app").to_str().unwrap())
+        );
+        assert_eq!(global_store.saved_queries("app").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_pgide_data_folder_moves_to_mantra_once() {
+        let root = std::env::temp_dir().join(format!("mantra-rename-{}", uuid::Uuid::new_v4()));
+        let legacy = root.join("pgide");
+        fs::create_dir_all(legacy.join("queries")).unwrap();
+        fs::write(legacy.join("pgide.sqlite"), "db").unwrap();
+        fs::write(legacy.join("pgide.sqlite-wal"), "wal").unwrap();
+        let data_dir = root.join("mantra");
+        // The log file creates the mantra folder before storage opens.
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("mantra.log"), "log").unwrap();
+
+        assert!(move_legacy_data_dir(&legacy, &data_dir).unwrap());
+        assert!(data_dir.join("queries").exists());
+        assert!(!legacy.exists());
+        assert_eq!(
+            fs::read_to_string(data_dir.join("mantra.sqlite")).unwrap(),
+            "db"
+        );
+        assert_eq!(
+            fs::read_to_string(data_dir.join("mantra.sqlite-wal")).unwrap(),
+            "wal"
+        );
+        assert!(!move_legacy_data_dir(&legacy, &data_dir).unwrap());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::{
-    action::Action,
+    action::{Action, Motion, Operator},
     app::{Focus, Keymap, Mode},
 };
 
@@ -49,6 +49,9 @@ fn standard_editor_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('z') if control => Some(Action::Undo),
         KeyCode::Char('Z') if control => Some(Action::Redo),
         KeyCode::Char('y') if control => Some(Action::Redo),
+        // VS Code habits: Ctrl-W closes the tab, Ctrl-/ toggles a comment.
+        KeyCode::Char('w') if control => Some(Action::RequestCloseQueryTab),
+        KeyCode::Char('/' | '_' | '7') if control => Some(Action::ToggleComment),
         KeyCode::Up => Some(Action::CompletionUpOrMoveUp),
         KeyCode::Down => Some(Action::CompletionDownOrMoveDown),
         _ => standard_global_key(key),
@@ -99,6 +102,9 @@ pub fn map_key(
             (modifiers, KeyCode::Char('d')) if modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(Action::OverlayDelete)
             }
+            (modifiers, KeyCode::Char('u')) if modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(Action::OverlayClear)
+            }
             (_, KeyCode::Down) => Some(Action::OverlayNext),
             (_, KeyCode::Up) => Some(Action::OverlayPrevious),
             (modifiers, KeyCode::Char(character))
@@ -117,9 +123,27 @@ pub fn map_key(
     } else {
         Mode::Normal
     };
-    if key.code == KeyCode::F(1) {
+    // Function keys reach the app in every terminal; Ctrl-Enter needs the kitty keyboard
+    // protocol, which macOS Terminal.app and default iTerm2 do not speak.
+    // Ctrl-Shift-P (VS Code habit) opens the palette from anywhere, INSERT mode included.
+    // Terminals with the kitty protocol report it as `P` (sometimes `p` + SHIFT).
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && (key.code == KeyCode::Char('P')
+            || (key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::SHIFT)))
+    {
         *sequence = None;
-        return Some(Action::ToggleHelp);
+        return Some(Action::OpenCommandPalette);
+    }
+    let function_key = match key.code {
+        KeyCode::F(1) => Some(Action::ToggleHelp),
+        KeyCode::F(5) => Some(Action::RunQuery),
+        KeyCode::F(6) => Some(Action::RunBufferTransaction),
+        KeyCode::F(7) => Some(Action::ExplainQuery),
+        _ => None,
+    };
+    if function_key.is_some() {
+        *sequence = None;
+        return function_key;
     }
     if keymap == Keymap::Standard {
         let action = if focus == Focus::Editor {
@@ -143,6 +167,8 @@ pub fn map_key(
             KeyCode::Char('k') | KeyCode::Up => Some(Action::FocusUp),
             KeyCode::Char('j') | KeyCode::Down => Some(Action::FocusDown),
             KeyCode::Char('s') => Some(Action::SaveQuery),
+            // Ctrl-W deletes a word in vim INSERT mode, so it closes tabs everywhere else.
+            KeyCode::Char('w') if mode != Mode::Insert => Some(Action::RequestCloseQueryTab),
             _ => None,
         };
         if shared.is_some() {
@@ -164,8 +190,20 @@ pub fn map_key(
         return Some(Action::AcceptCompletionOrIndent);
     }
 
+    if mode == Mode::Insert
+        && key.code == KeyCode::Backspace
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return Some(Action::DeleteWordBackward);
+    }
+
     if mode == Mode::Insert && key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
+            KeyCode::Char('w') => Some(Action::DeleteWordBackward),
+            // Ctrl-/ arrives as `/`, `_` or `7` depending on the terminal.
+            KeyCode::Char('/' | '_' | '7') => Some(Action::ToggleComment),
             KeyCode::Char(' ') => Some(Action::TriggerCompletion),
             KeyCode::Char('n') => Some(Action::NextCompletion),
             KeyCode::Char('p') => Some(Action::PreviousCompletion),
@@ -201,6 +239,7 @@ pub fn map_key(
             match (pending, key.code) {
                 ('y', KeyCode::Char('y')) => return Some(Action::YankResultRow),
                 ('y', KeyCode::Char('a')) => return Some(Action::YankTableAiPrompt),
+                ('y', KeyCode::Char('c')) => return Some(Action::YankResultColumn),
                 ('d', KeyCode::Char('d')) => return Some(Action::RequestDeleteResultRow),
                 _ => {}
             }
@@ -224,6 +263,7 @@ pub fn map_key(
                 None
             }
             KeyCode::Char('e') => Some(Action::EditResultCell),
+            KeyCode::Char('r') => Some(Action::ViewResultRecord),
             KeyCode::Char('s') => Some(Action::SortResults),
             KeyCode::Char('/') => Some(Action::StartResultFilter),
             KeyCode::Char('x') => Some(Action::OpenExportMenu),
@@ -271,6 +311,7 @@ pub fn map_key(
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
             KeyCode::Char('r') if mode == Mode::Normal => Some(Action::Redo),
+            KeyCode::Char('/' | '_' | '7') if focus == Focus::Editor => Some(Action::ToggleComment),
             KeyCode::Char('n') if focus == Focus::Editor => Some(Action::NewQueryTab),
             KeyCode::Char('n') => Some(Action::MoveDown),
             KeyCode::Char('p') => Some(Action::MoveUp),
@@ -328,11 +369,26 @@ pub fn map_key(
     }
 
     if let Some(pending) = sequence.take() {
+        if let Some(operator) = operator_of(pending) {
+            return operator_key(operator, pending, key.code, sequence);
+        }
+        if let Some((operator, scope)) = text_object_of(pending) {
+            return match (scope, key.code) {
+                ('i', KeyCode::Char('w')) => Some(Action::Operate(operator, Motion::InnerWord)),
+                ('a', KeyCode::Char('w')) => Some(Action::Operate(operator, Motion::AWord)),
+                ('g', KeyCode::Char('g')) => Some(Action::Operate(operator, Motion::ToStart)),
+                _ => None,
+            };
+        }
         return match (pending, key.code) {
-            ('d', KeyCode::Char('d')) => Some(Action::DeleteCurrentLine),
             ('g', KeyCode::Char('g')) => Some(Action::GoToFirstLine),
             ('g', KeyCode::Char('t')) => Some(Action::NextQueryTab),
             ('g', KeyCode::Char('T')) => Some(Action::PreviousQueryTab),
+            ('g', KeyCode::Char('c')) => {
+                *sequence = Some('#');
+                None
+            }
+            ('#', KeyCode::Char('c')) => Some(Action::ToggleComment),
             _ => None,
         };
     }
@@ -361,7 +417,16 @@ pub fn map_key(
         KeyCode::Char('G') => Some(Action::GoToLastLine),
         KeyCode::Char('[') => Some(Action::PreviousInspectorSection),
         KeyCode::Char(']') => Some(Action::NextInspectorSection),
+        KeyCode::Char('p') if focus == Focus::Editor => Some(Action::PasteAfter),
+        KeyCode::Char('P') if focus == Focus::Editor => Some(Action::PasteBefore),
         KeyCode::Char('p') => Some(Action::PreviewInspectedTable),
+        KeyCode::Char('D') => Some(Action::Operate(Operator::Delete, Motion::LineEnd)),
+        KeyCode::Char('C') => Some(Action::Operate(Operator::Change, Motion::LineEnd)),
+        KeyCode::Char('Y') => Some(Action::Operate(Operator::Yank, Motion::Line)),
+        KeyCode::Char(pending @ ('c' | 'y')) if focus == Focus::Editor => {
+            *sequence = Some(pending);
+            None
+        }
         KeyCode::Esc => Some(Action::CloseInspector),
         KeyCode::Char('g') => {
             *sequence = Some('g');
@@ -383,6 +448,65 @@ pub fn map_key(
         KeyCode::Right | KeyCode::Char('l') => Some(Action::MoveRight),
         _ => None,
     }
+}
+
+/// The pending key of a vim operator: `d`, `c`, `y`.
+fn operator_of(pending: char) -> Option<Operator> {
+    match pending {
+        'd' => Some(Operator::Delete),
+        'c' => Some(Operator::Change),
+        'y' => Some(Operator::Yank),
+        _ => None,
+    }
+}
+
+// An operator followed by `i`, `a` or `g` waits for one more key; these private-use
+// characters remember which operator and which of the three.
+const TEXT_OBJECTS: [(char, Operator, char); 9] = [
+    ('\u{e000}', Operator::Delete, 'i'),
+    ('\u{e001}', Operator::Delete, 'a'),
+    ('\u{e002}', Operator::Delete, 'g'),
+    ('\u{e003}', Operator::Change, 'i'),
+    ('\u{e004}', Operator::Change, 'a'),
+    ('\u{e005}', Operator::Change, 'g'),
+    ('\u{e006}', Operator::Yank, 'i'),
+    ('\u{e007}', Operator::Yank, 'a'),
+    ('\u{e008}', Operator::Yank, 'g'),
+];
+
+fn text_object_of(pending: char) -> Option<(Operator, char)> {
+    TEXT_OBJECTS
+        .iter()
+        .find(|(code, _, _)| *code == pending)
+        .map(|(_, operator, scope)| (*operator, *scope))
+}
+
+/// The key after `d`, `c` or `y`: a motion, the same key again for the whole line, or the
+/// start of a text object (`iw`, `aw`) or `gg`.
+fn operator_key(
+    operator: Operator,
+    pending: char,
+    code: KeyCode,
+    sequence: &mut Option<char>,
+) -> Option<Action> {
+    let motion = match code {
+        KeyCode::Char(character) if character == pending => Motion::Line,
+        KeyCode::Char('w') => Motion::WordForward,
+        KeyCode::Char('e') => Motion::WordEnd,
+        KeyCode::Char('b') => Motion::WordBackward,
+        KeyCode::Char('$') => Motion::LineEnd,
+        KeyCode::Char('0') => Motion::LineStart,
+        KeyCode::Char('G') => Motion::ToEnd,
+        KeyCode::Char(scope @ ('i' | 'a' | 'g')) => {
+            *sequence = TEXT_OBJECTS
+                .iter()
+                .find(|(_, candidate, object)| *candidate == operator && *object == scope)
+                .map(|(code, _, _)| *code);
+            return None;
+        }
+        _ => return None,
+    };
+    Some(Action::Operate(operator, motion))
 }
 
 fn map_leader_key(key: KeyEvent, sequence: &mut Option<char>) -> Option<Action> {
@@ -408,6 +532,11 @@ fn map_leader_key(key: KeyEvent, sequence: &mut Option<char>) -> Option<Action> 
         }
         (' ', KeyCode::Char('r')) => Some(Action::RunQuery),
         (' ', KeyCode::Char('R')) => Some(Action::RunBufferTransaction),
+        (' ', KeyCode::Char('t')) => Some(Action::OpenThemePicker),
+        (' ', KeyCode::Char('F')) => Some(Action::FormatStatement),
+        (' ', KeyCode::Char('x')) => Some(Action::ExplainQuery),
+        (' ', KeyCode::Char('X')) => Some(Action::ExplainAnalyzeQuery),
+        ('D', KeyCode::Char('h')) => Some(Action::HealthCheck),
         (' ', KeyCode::Char('n')) => Some(Action::NewQueryTab),
         (' ', KeyCode::Char('e')) => Some(Action::ToggleExplorer),
         (' ', KeyCode::Char('c')) => Some(Action::Reconnect),
@@ -418,6 +547,7 @@ fn map_leader_key(key: KeyEvent, sequence: &mut Option<char>) -> Option<Action> 
         ('f', KeyCode::Char('h')) => Some(Action::OpenHistoryFinder),
         ('f', KeyCode::Char('s')) => Some(Action::SaveQueryAs),
         ('f', KeyCode::Char('t')) => Some(Action::OpenTableFinder),
+        ('f', KeyCode::Char('g')) => Some(Action::OpenCommandPalette),
         ('D', KeyCode::Char('v')) => Some(Action::OpenSchemaDiagram),
         ('b', KeyCode::Char('d')) => Some(Action::RequestCloseQueryTab),
         ('b', KeyCode::Char('n')) => Some(Action::NextQueryTab),
@@ -429,6 +559,188 @@ fn map_leader_key(key: KeyEvent, sequence: &mut Option<char>) -> Option<Action> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vim_operators_motions_and_text_objects() {
+        let keys = |typed: &str| {
+            let mut sequence = None;
+            let mut last = None;
+            for character in typed.chars() {
+                last = map_key(
+                    KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                    &mut sequence,
+                    Mode::Normal,
+                    Focus::Editor,
+                    false,
+                    false,
+                    Keymap::Vim,
+                );
+            }
+            last
+        };
+        let operate = |operator, motion| Some(Action::Operate(operator, motion));
+        assert_eq!(keys("dd"), operate(Operator::Delete, Motion::Line));
+        assert_eq!(keys("dw"), operate(Operator::Delete, Motion::WordForward));
+        assert_eq!(keys("dG"), operate(Operator::Delete, Motion::ToEnd));
+        assert_eq!(keys("dgg"), operate(Operator::Delete, Motion::ToStart));
+        assert_eq!(keys("ciw"), operate(Operator::Change, Motion::InnerWord));
+        assert_eq!(keys("daw"), operate(Operator::Delete, Motion::AWord));
+        assert_eq!(keys("yy"), operate(Operator::Yank, Motion::Line));
+        assert_eq!(keys("c$"), operate(Operator::Change, Motion::LineEnd));
+        assert_eq!(keys("D"), operate(Operator::Delete, Motion::LineEnd));
+        assert_eq!(keys("C"), operate(Operator::Change, Motion::LineEnd));
+        assert_eq!(keys("p"), Some(Action::PasteAfter));
+        assert_eq!(keys("P"), Some(Action::PasteBefore));
+        assert_eq!(keys("gcc"), Some(Action::ToggleComment));
+        assert_eq!(keys("gg"), Some(Action::GoToFirstLine));
+        assert_eq!(keys(" F"), Some(Action::FormatStatement));
+    }
+
+    #[test]
+    fn control_w_closes_tabs_and_f5_runs_in_every_terminal() {
+        let press = |code, modifiers, mode, keymap| {
+            map_key(
+                KeyEvent::new(code, modifiers),
+                &mut None,
+                mode,
+                Focus::Editor,
+                false,
+                false,
+                keymap,
+            )
+        };
+        assert_eq!(
+            press(
+                KeyCode::Char('w'),
+                KeyModifiers::CONTROL,
+                Mode::Insert,
+                Keymap::Standard
+            ),
+            Some(Action::RequestCloseQueryTab)
+        );
+        assert_eq!(
+            press(
+                KeyCode::Char('w'),
+                KeyModifiers::CONTROL,
+                Mode::Insert,
+                Keymap::Vim
+            ),
+            Some(Action::DeleteWordBackward)
+        );
+        assert_eq!(
+            press(
+                KeyCode::Backspace,
+                KeyModifiers::ALT,
+                Mode::Insert,
+                Keymap::Standard
+            ),
+            Some(Action::DeleteWordBackward)
+        );
+        for mode in [Mode::Insert, Mode::Normal] {
+            assert_eq!(
+                press(KeyCode::Char('/'), KeyModifiers::CONTROL, mode, Keymap::Vim),
+                Some(Action::ToggleComment)
+            );
+        }
+        for keymap in [Keymap::Vim, Keymap::Standard] {
+            for focus in [Focus::Explorer, Focus::Editor, Focus::Results] {
+                for mode in [Mode::Normal, Mode::Insert] {
+                    for key in [
+                        KeyEvent::new(KeyCode::Char('P'), KeyModifiers::CONTROL),
+                        KeyEvent::new(
+                            KeyCode::Char('P'),
+                            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                        ),
+                        KeyEvent::new(
+                            KeyCode::Char('p'),
+                            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                        ),
+                    ] {
+                        assert_eq!(
+                            map_key(key, &mut None, mode, focus, false, false, keymap),
+                            Some(Action::OpenCommandPalette)
+                        );
+                    }
+                }
+            }
+        }
+        let mut sequence = Some('f');
+        assert_eq!(
+            map_key(
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+                &mut sequence,
+                Mode::Normal,
+                Focus::Editor,
+                false,
+                false,
+                Keymap::Vim,
+            ),
+            Some(Action::OpenCommandPalette)
+        );
+        // Vim keeps plain Ctrl-P as "up"; Ctrl-Shift-P (above) is its palette key.
+        for focus in [Focus::Explorer, Focus::Editor, Focus::Results] {
+            assert_eq!(
+                map_key(
+                    KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                    &mut None,
+                    Mode::Normal,
+                    focus,
+                    false,
+                    false,
+                    Keymap::Vim,
+                ),
+                Some(Action::MoveUp)
+            );
+            assert_eq!(
+                map_key(
+                    KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                    &mut None,
+                    Mode::Insert,
+                    focus,
+                    false,
+                    false,
+                    Keymap::Standard,
+                ),
+                Some(Action::OpenCommandPalette)
+            );
+        }
+        assert_eq!(
+            map_key(
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                &mut None,
+                Mode::Insert,
+                Focus::Editor,
+                false,
+                false,
+                Keymap::Vim,
+            ),
+            Some(Action::PreviousCompletion)
+        );
+        assert_eq!(
+            map_key(
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+                &mut None,
+                Mode::Normal,
+                Focus::Editor,
+                false,
+                false,
+                Keymap::Vim,
+            ),
+            Some(Action::RequestCloseQueryTab)
+        );
+        assert_eq!(
+            map_key(
+                KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE),
+                &mut None,
+                Mode::Insert,
+                Focus::Editor,
+                false,
+                false,
+                Keymap::Standard,
+            ),
+            Some(Action::RunQuery)
+        );
+    }
 
     #[test]
     fn standard_shortcuts_work_from_every_panel() {
@@ -751,7 +1063,7 @@ mod tests {
                 false,
                 false,
             ),
-            Some(Action::DeleteCurrentLine)
+            Some(Action::Operate(Operator::Delete, Motion::Line))
         );
     }
 
@@ -762,6 +1074,7 @@ mod tests {
             ('[', KeyModifiers::NONE, Action::PreviousInspectorSection),
             (']', KeyModifiers::NONE, Action::NextInspectorSection),
             ('p', KeyModifiers::CONTROL, Action::MoveUp),
+            ('n', KeyModifiers::CONTROL, Action::MoveDown),
         ] {
             assert_eq!(
                 map_key_event(

@@ -7,7 +7,7 @@ The name is intentionally broader than a driver or a single screen. The product 
 repeatable PostgreSQL workflow that stays close to the keyboard while remaining usable with a
 mouse.
 
-![Mantra demo: browsing tables, inspecting a schema, writing SQL with completion, and navigating results](docs/demo.gif)
+![Mantra demo: picking a theme, writing SQL with completion, running it, reading the query plan, a database health check, and a destructive DELETE stopped for confirmation](docs/demo.gif)
 
 ## Why this exists
 
@@ -143,12 +143,47 @@ store passwords; Mantra asks for a password when the server needs one (or reads 
   panels, or `Space Space`): search every action and see its shortcut.
 - **Explorer**: `Enter` or a click on a table shows its first 100 rows in a reusable preview tab;
   `s` opens its structure (columns, keys, constraints, indexes, storage).
-- **Results**: `Enter` shows the full cell (JSON pretty-printed), `s` sorts by the selected column,
-  `/` filters rows, `x` exports as CSV, TSV, JSON, or Markdown to the clipboard or a file.
-- **Safety**: `DROP`, `TRUNCATE`, `ALTER … DROP`, `DELETE`, and `UPDATE` without `WHERE` ask for
-  confirmation first. Start with `--read-only` (or toggle it from the palette) to have PostgreSQL
+- **Running**: `F5` runs the statement under the cursor, `F6` the whole buffer in one
+  transaction, and `F7` shows its query plan (plain `EXPLAIN`, which never executes the
+  statement). Function keys work in every terminal; `Ctrl-Enter` needs one that speaks the kitty
+  keyboard protocol (Kitty, WezTerm, Ghostty, recent iTerm2 with it enabled), so macOS
+  Terminal.app users should use `F5` — Mantra says so at startup when it detects this.
+- **Query plans in plain language**: `F7` / `Space x` explains the statement under the cursor —
+  each step with what it does and its share of the cost — then lists findings with the SQL to fix
+  them: filters no index serves (`CREATE INDEX CONCURRENTLY …`), large tables read in full for a
+  join, big or spilled sorts, and nested loops over many rows. `Space X` runs EXPLAIN ANALYZE for
+  read-only statements and also flags row estimates that are far off (`ANALYZE …`).
+- **Autocomplete that knows PostgreSQL**: columns of the tables in your statement first, then
+  built-in functions (`now()`, `date_trunc()`, `coalesce()`, `jsonb_build_object()`…) and your
+  own database functions, each with a short description; type `trig` or `upsert` for templates.
+- **Database health check**: `\health` or `Space d h` lists foreign keys without an index, large
+  tables read mostly by full scans, dead-row bloat, tables without a primary key, long-running and
+  idle-in-transaction sessions, duplicate and unused indexes, and tables without statistics — most
+  severe first, each with a fix. Press `r` on a row to read it whole, `y` to copy the fix.
+- **psql habits**: `\dt`, `\dv`, `\di`, `\ds`, `\df`, `\dn`, `\du`, `\l`, `\conninfo`
+  (each with an optional `pattern*`), `\d NAME` for a table's structure, `\health`, and `\q` to
+  quit.
+- **Results**: `Enter` shows the full cell (JSON pretty-printed), `r` shows the whole row as a
+  record, `s` sorts by the selected column, `/` filters rows, `x` exports as CSV, TSV, JSON, or
+  Markdown to the clipboard or a file. `y` / `yy` / `yc` / `ya` copy the cell, row, column, or
+  every visible row. The first column stays pinned while scrolling right. SQL NULL shows as
+  `<null>`, so it never looks like the text `'NULL'`. A result keeps its first 10,000 rows and
+  reports the full count; add `LIMIT`/`OFFSET` to page further.
+- **Errors** point at the failing line and column with a caret under the SQL.
+- **Finders** (`Space f f/h/t`, the command palette, connections) rank fuzzy matches, highlight
+  the matched characters, and `Ctrl-U` clears the search.
+- **Copying over SSH or in tmux** uses the terminal's OSC 52 clipboard when local tools can't reach
+  your machine.
+- **Safety**: `DROP`, `TRUNCATE`, `ALTER … DROP` and `DELETE` ask for confirmation first in red;
+  every `UPDATE` asks in yellow. Start with `--read-only` (or toggle it from the palette) to have PostgreSQL
   reject every write in the session; the header shows `READ-ONLY`, and `REMOTE` for non-local
-  servers.
+  servers. A remote server with writes allowed turns the header red with `WRITES ALLOWED`.
+- **Themes**: `Space t` (or `Ctrl-P` → "Theme…") previews Tokyo Night, Catppuccin, Gruvbox,
+  Nord, Dracula, Rosé Pine, One Dark and more live as you move; Enter keeps one, Esc reverts.
+  The default, Mantra, uses your terminal's own colors.
+- **Editing style**: the status bar says `VIM …` or `STANDARD …`. The choice is saved per
+  machine, so a new machine asks again; switch any time: `Ctrl-P` (in vim: `Ctrl-Shift-P`, `Space f g` or `:`), type
+  `vim` or `standard`, Enter.
 
 ## Vim keymap
 
@@ -177,7 +212,8 @@ store passwords; Mantra asks for a password when the server needs one (or reads 
 - `Ctrl-Shift-Enter` or `<leader>R`: run the complete buffer in one atomic transaction
 - `Ctrl-s`: save the current query; the first save asks for a name
 - `Ctrl-n` in the NORMAL SQL editor, or `<leader>n`: open a new empty query tab
-- `<leader>bd`: close the current tab after confirmation without deleting its saved query
+- `<leader>bd` or `Ctrl-W`: close the current tab without deleting its saved query (asks first only
+  when it has unsaved changes)
 - `<leader>ff`: fuzzy-find saved queries for the current project and database
 - `<leader>fh`: fuzzy-find automatically recorded query history
 - `<leader>ft`: fuzzy-find a table and open its inspector
@@ -217,12 +253,13 @@ INSERT INTO projects (name)
 VALUES ('Mantra'), ('Atlas');
 ```
 
-Press `Ctrl-Shift-Enter` or `<leader>R`. Mantra starts the transaction, executes the complete
-buffer, commits only when every statement succeeds, and rolls back everything on the first error.
+Press `Ctrl-Shift-Enter`, `F6`, or `<leader>R`. Mantra starts the transaction, executes the
+complete buffer, commits only when every statement succeeds, and rolls back everything on the
+first error. The last statement's rows (or its row count) are shown, and the status line says
+`Transaction committed · 3 statements`, or `Ran 2 statements` when the buffer only reads.
 Do not add `BEGIN`, `COMMIT`, or `ROLLBACK`; transaction scripts reject those commands to prevent an
 accidental early commit. Successful scripts refresh the Explorer and completion metadata, so newly
-created tables are available immediately. Run a final `SELECT` separately with `Ctrl-Enter` when
-you want a result grid.
+created tables are available immediately.
 
 The SQL editor uses PostgreSQL-aware tokenization for syntax colors. Completion is scoped to the
 relations referenced by the current statement—even when its `FROM` clause is after the cursor—so
@@ -251,10 +288,13 @@ commands.
 ## Saved queries and history
 
 Press `Ctrl-s` to name and save the current SQL buffer. Later `Ctrl-s` updates the same saved
-query. Saved queries are scoped to both the directory where Mantra was started and the connected
-database. A portable SQL copy is written to `.pgide/queries/`, while searchable metadata and query
-history are stored in Mantra's platform-local SQLite database. The `.pgide` path is retained for
-compatibility with workspaces created before the product was renamed to Mantra.
+query. Saved queries, history, and reopened tabs belong to the connected database, wherever Mantra
+was started, and a different database never shows them. Each query is a plain `.sql` file in
+Mantra's data folder — `~/Library/Application Support/mantra/queries/<database>/` on macOS,
+`~/.local/share/mantra/queries/<database>/` on Linux — next to the SQLite index of names and
+history. Queries saved by earlier versions under a project's `.pgide/queries/` are adopted on the
+next start (the old files are left in place), and data from the earlier `pgide` folder moves to
+`mantra` automatically.
 
 - `<leader>ff` (Space, `f`, `f`): open saved queries
 - `<leader>fh` (Space, `f`, `h`): open query history

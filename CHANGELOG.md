@@ -1,5 +1,84 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `F5` / `F6` / `F7` run the statement, run the buffer as a transaction, and show its query plan —
+  in every terminal, including macOS Terminal.app where `Ctrl-Enter` cannot be sent.
+- psql-style backslash commands: `\dt`, `\dv`, `\di`, `\ds`, `\df`, `\dn`, `\du`, `\l`,
+  `\conninfo`, `\d NAME`, and `\q`.
+- Row record view (`r`), copy column (`yc`) and all visible rows (`ya`), a pinned first column
+  with `◀ ▶` scroll hints, and full-width single-column results such as query plans.
+- Errors show the failing line and column with a caret.
+- Query plans explained in plain language (`F7` / `Space x`), with findings and suggested fixes:
+  unindexed filters and join columns, large sorts, nested loops; `Space X` runs EXPLAIN ANALYZE
+  for read-only statements and flags stale statistics.
+- Database health check (`\health`, `Space d h`): missing foreign-key indexes, sequential-scan
+  heavy tables, bloat, missing primary keys, long-running or idle-in-transaction sessions,
+  duplicate and unused indexes, and missing statistics.
+- The plan report opens in a window with metric cards, cost bars per step, and fixes to copy
+  (`f`); in the result grid a plan is marked as a text report, and every copy key copies it whole.
+- Autocomplete knows ~110 PostgreSQL functions (date/time, aggregates, window, text, JSON, array,
+  admin) with a description of each, your own database functions with their signatures, more
+  keywords (including trigger and PL/pgSQL syntax), and templates for trigger functions,
+  triggers, `updated_at` triggers, upserts, and set-returning functions. Columns of the tables in
+  the statement rank first; the cursor lands inside a function's parentheses.
+- Themes: `Space t` (or "Theme…" in `Ctrl-P`) lists Mantra (your terminal's colors), Tokyo
+  Night, Tokyo Night Storm, Catppuccin Mocha and Latte, Gruvbox Dark, Nord, Dracula, Rosé Pine,
+  and One Dark. Moving through the list previews each one live; Enter keeps it (saved across
+  restarts), Esc goes back.
+- Editor: long lines scroll sideways instead of hiding the cursor; emoji and wide characters
+  keep the cursor in place; brackets and quotes close themselves (and are typed over);
+  Enter keeps the indentation; `Ctrl-/` or `gcc` toggles comments; `Alt-Backspace` (and
+  `Ctrl-W` in vim INSERT) deletes a word; undo goes a word at a time; up/down keep their column;
+  pasted Windows line endings and tabs are cleaned up; the matching bracket is highlighted; and
+  a gutter marker shows which statement `Space r` will run.
+- The plan window never suggests an index that already exists: when a filter or join column
+  is indexed but PostgreSQL still reads the whole table, it says why instead.
+- Every `UPDATE` now asks before it runs, like `DELETE` (it used to ask only without a
+  `WHERE`). The confirmation is redesigned: a red DESTRUCTIVE badge for anything that removes
+  data (`DELETE`, `DROP`, `TRUNCATE`) and a yellow WRITES DATA badge for `UPDATE`, the
+  database it will run on, each reason as a bullet, the SQL highlighted, and Cancel / Run
+  buttons.
+- Vim: `d`, `c` and `y` work with `w`, `e`, `b`, `iw`, `aw`, `$`, `0`, `G` and `gg`; `dd`,
+  `cc`, `yy`, `D`, `C` and `Y`; `p` and `P` paste what was yanked or deleted (whole lines go
+  below or above). `Space F` (or "Format statement" in `Ctrl-P`) formats the statement under
+  the cursor; statements with comments are left alone, and the result is checked to mean the
+  same SQL.
+- Highlighting: column names such as `name` or `status` are no longer drawn as keywords;
+  functions and types have their own colors; an unclosed quote or comment no longer turns off
+  highlighting for the whole buffer.
+- `Ctrl-Shift-P` opens the command palette from anywhere, INSERT mode included. In vim mode plain
+  `Ctrl-P` keeps its vim meaning (up), and `Space f g` also opens the palette; in standard
+  editing `Ctrl-P` opens it as before. The editing-style command is found by searching "vim" or
+  "standard".
+- Redesigned finders: ranked fuzzy matches with highlighted characters, right-aligned details
+  (run time and age for history), SQL preview, centered empty states, and `Ctrl-U` to clear.
+- OSC 52 clipboard over SSH and as a fallback when no clipboard tool is installed.
+- A red header with `WRITES ALLOWED` for writable remote connections; the status bar names the
+  editing style (`VIM` / `STANDARD`).
+- Running the whole buffer (`Space R` / `F6`) shows the last statement's rows and says how many
+  statements ran, instead of a placeholder "committed atomically" table; read-only buffers say
+  `Ran N statements` rather than claiming a commit.
+- `Ctrl-W` closes the tab in vim NORMAL mode too; tabs without unsaved changes close without a
+  confirmation.
+
+### Changed
+
+- Saved queries, history, and reopened tabs are scoped to the database only, no longer to the
+  directory Mantra was started in. Query files live in Mantra's data folder under
+  `queries/<database>/`; queries from earlier `.pgide/queries/` folders are adopted on start.
+- Mantra's data folder and database are renamed from `pgide` to `mantra`; existing data moves on
+  the first start.
+
+### Fixed
+
+- A text value `'NULL'` was treated as SQL NULL: generated `UPDATE`/`DELETE` SQL used `= NULL`,
+  and exports wrote it as empty or `null`.
+- A large `SELECT` loaded every row into memory and re-measured all rows on every frame; results
+  now keep the first 10,000 rows and report the total.
+
 ## 0.3.0 — 2026-11-28
 
 Mantra now connects to hosted and tunnelled PostgreSQL over TLS, is approachable on first launch

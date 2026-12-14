@@ -13,10 +13,24 @@ pub enum Action {
     InspectSelectedTable,
     DismissCompletion,
     OverlayDelete,
+    OverlayClear,
     ToggleReadOnly,
     SortResults,
     StartResultFilter,
     ViewResultCell,
+    ViewResultRecord,
+    YankResultColumn,
+    ExplainQuery,
+    ExplainAnalyzeQuery,
+    HealthCheck,
+    OpenThemePicker,
+    DeleteWordBackward,
+    ToggleComment,
+    /// A vim operator (`d`, `c`, `y`) applied over a motion or text object.
+    Operate(Operator, Motion),
+    PasteAfter,
+    PasteBefore,
+    FormatStatement,
     OpenExportMenu,
     ExportResults(ExportFormat, ExportTarget),
     EnterInsertMode,
@@ -53,7 +67,6 @@ pub enum Action {
     PreviousCompletion,
     Activate,
     OpenLineBelow,
-    DeleteCurrentLine,
     Undo,
     Redo,
     YankResultCell,
@@ -97,4 +110,29 @@ pub enum Action {
     MoveRight,
     MoveUp,
     MoveDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operator {
+    Delete,
+    Change,
+    Yank,
+}
+
+/// What a vim operator acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motion {
+    /// The whole line (`dd`, `cc`, `yy`).
+    Line,
+    WordForward,
+    WordEnd,
+    WordBackward,
+    LineEnd,
+    LineStart,
+    /// To the last line (`dG`), whole lines.
+    ToEnd,
+    /// To the first line (`dgg`), whole lines.
+    ToStart,
+    InnerWord,
+    AWord,
 }

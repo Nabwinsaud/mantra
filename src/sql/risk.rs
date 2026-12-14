@@ -12,6 +12,8 @@ use sqlparser::{
 pub struct Risk {
     pub title: &'static str,
     pub reasons: Vec<String>,
+    /// Removes data (red); otherwise it only rewrites rows (yellow).
+    pub severe: bool,
 }
 
 impl Risk {
@@ -26,9 +28,9 @@ impl Risk {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Severity {
-    /// Removes or rewrites matching rows.
+    /// Rewrites rows (UPDATE).
     Write,
-    /// Affects every row, or removes structure.
+    /// Removes rows or structure.
     Total,
 }
 
@@ -48,8 +50,9 @@ pub fn assess(sql: &str) -> Option<Risk> {
     Some(Risk {
         title: match worst {
             Severity::Total => "This SQL can permanently remove data",
-            Severity::Write => "This SQL deletes rows",
+            Severity::Write => "This SQL changes existing rows",
         },
+        severe: worst == Severity::Total,
         reasons: findings.into_iter().map(|(_, reason)| reason).collect(),
     })
 }
@@ -93,19 +96,24 @@ fn classify(statement: &Statement, findings: &mut Vec<(Severity, String)>) {
                 ));
             } else {
                 findings.push((
-                    Severity::Write,
+                    Severity::Total,
                     format!("DELETE removes matching rows from {tables}"),
                 ));
             }
         }
-        Statement::Update(update) if update.selection.is_none() && update.from.is_none() => {
-            findings.push((
-                Severity::Total,
-                format!(
-                    "UPDATE without WHERE changes every row in {}",
-                    table_name(&update.table)
-                ),
-            ));
+        Statement::Update(update) => {
+            let table = table_name(&update.table);
+            findings.push(if update.selection.is_none() && update.from.is_none() {
+                (
+                    Severity::Write,
+                    format!("UPDATE without WHERE changes every row in {table}"),
+                )
+            } else {
+                (
+                    Severity::Write,
+                    format!("UPDATE rewrites matching rows in {table}"),
+                )
+            });
         }
         Statement::AlterTable(alter) => {
             for operation in &alter.operations {
@@ -178,8 +186,8 @@ fn fallback(sql: &str, findings: &mut Vec<(Severity, String)>) {
                 statement_start = false;
                 let keyword = word.value.to_ascii_uppercase();
                 let severity = match keyword.as_str() {
-                    "DROP" | "TRUNCATE" => Some(Severity::Total),
-                    "DELETE" | "UPDATE" => Some(Severity::Write),
+                    "DROP" | "TRUNCATE" | "DELETE" => Some(Severity::Total),
+                    "UPDATE" => Some(Severity::Write),
                     _ => None,
                 };
                 if let Some(severity) = severity {
@@ -207,7 +215,6 @@ mod tests {
         for sql in [
             "SELECT * FROM users",
             "INSERT INTO users (name) VALUES ('a')",
-            "UPDATE users SET name = 'a' WHERE id = 1",
             "CREATE TABLE t (id int)",
             "ALTER TABLE t ADD COLUMN x int",
             "-- DROP TABLE users\nSELECT 1",
@@ -215,6 +222,15 @@ mod tests {
         ] {
             assert_eq!(assess(sql), None, "{sql}");
         }
+    }
+
+    #[test]
+    fn every_update_asks_first() {
+        let risk = assess("UPDATE users SET name = 'a' WHERE id = 1").unwrap();
+        assert_eq!(risk.reasons, ["UPDATE rewrites matching rows in users"]);
+        assert!(!risk.severe);
+        assert!(!assess("UPDATE users SET name = 'a'").unwrap().severe);
+        assert!(assess("DELETE FROM users WHERE id = 1").unwrap().severe);
     }
 
     #[test]
@@ -251,9 +267,10 @@ mod tests {
 
     #[test]
     fn scripts_list_the_worst_risk_first() {
-        let risk =
-            assess("DELETE FROM a WHERE id = 1; INSERT INTO b VALUES (1); DROP SCHEMA archive")
-                .unwrap();
+        let risk = assess(
+            "UPDATE a SET x = 1 WHERE id = 1; INSERT INTO b VALUES (1); DROP SCHEMA archive",
+        )
+        .unwrap();
         assert_eq!(risk.title, "This SQL can permanently remove data");
         assert_eq!(
             risk.reasons[0],

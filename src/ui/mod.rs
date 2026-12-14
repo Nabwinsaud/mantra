@@ -5,6 +5,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row, Table, Wrap},
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     action::Action,
@@ -75,7 +76,28 @@ pub fn mouse_action(column: u16, row: u16, width: u16, height: u16, app: &App) -
     }
 }
 
+fn theme() -> &'static crate::theme::Theme {
+    crate::theme::current()
+}
+
+/// Blanks an area for a popup, in the theme's own background.
+fn clear(frame: &mut Frame, area: Rect) {
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(base_style()), area);
+}
+
+/// The theme's text and background; the terminal's own when the theme has none.
+fn base_style() -> Style {
+    let theme = theme();
+    let style = Style::default().fg(theme.fg);
+    match theme.bg {
+        Some(bg) => style.bg(bg),
+        None => style,
+    }
+}
+
 pub fn draw(frame: &mut Frame, app: &App) {
+    frame.render_widget(Block::default().style(base_style()), frame.area());
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -86,7 +108,15 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .split(frame.area());
 
     frame.render_widget(
-        Paragraph::new(connection_header(app)).block(Block::default().borders(Borders::ALL)),
+        Paragraph::new(connection_header(app)).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(if remote_and_writable(app) {
+                    Style::default().fg(theme().red)
+                } else {
+                    Style::default()
+                }),
+        ),
         outer[0],
     );
 
@@ -134,22 +164,29 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
 }
 
+/// A non-local server with writes enabled: the header turns red as a constant reminder.
+fn remote_and_writable(app: &App) -> bool {
+    app.connection == ConnectionState::Connected
+        && !app.read_only
+        && app.server.as_ref().is_some_and(|server| !server.local)
+}
+
 /// Header line: product, database, endpoint, server version, encryption, and locality.
 fn connection_header(app: &App) -> Line<'static> {
     let mut spans = vec![Span::styled(
         " MANTRA ",
         Style::default().add_modifier(Modifier::BOLD),
     )];
-    let dim = Style::default().fg(Color::DarkGray);
+    let dim = Style::default().fg(theme().dark_gray);
     match (app.connection, &app.server) {
         (ConnectionState::Connecting, _) => {
             spans.push(Span::styled(
                 " ◌ connecting…",
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme().yellow),
             ));
         }
         (ConnectionState::Connected, Some(server)) => {
-            spans.push(Span::styled(" ● ", Style::default().fg(Color::Green)));
+            spans.push(Span::styled(" ● ", Style::default().fg(theme().green)));
             spans.push(Span::styled(
                 app.database_name.clone().unwrap_or_default(),
                 Style::default().add_modifier(Modifier::BOLD),
@@ -162,17 +199,17 @@ fn connection_header(app: &App) -> Line<'static> {
                 ));
             }
             spans.push(if server.encrypted {
-                Span::styled("  TLS", Style::default().fg(Color::Green))
+                Span::styled("  TLS", Style::default().fg(theme().green))
             } else if server.local {
                 Span::styled("  no TLS", dim)
             } else {
-                Span::styled("  UNENCRYPTED", Style::default().fg(Color::Yellow))
+                Span::styled("  UNENCRYPTED", Style::default().fg(theme().yellow))
             });
             if app.read_only {
                 spans.push(Span::styled(
                     "  READ-ONLY",
                     Style::default()
-                        .fg(Color::Green)
+                        .fg(theme().green)
                         .add_modifier(Modifier::BOLD),
                 ));
             }
@@ -180,19 +217,28 @@ fn connection_header(app: &App) -> Line<'static> {
                 spans.push(Span::styled(
                     "  REMOTE",
                     Style::default()
-                        .fg(Color::Magenta)
+                        .fg(theme().magenta)
                         .add_modifier(Modifier::BOLD),
                 ));
+                if !app.read_only {
+                    spans.push(Span::styled(
+                        "  WRITES ALLOWED",
+                        Style::default()
+                            .fg(theme().white)
+                            .bg(theme().red)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
             }
         }
         (ConnectionState::Connected, None) => {
-            spans.push(Span::styled(" ● ", Style::default().fg(Color::Green)));
+            spans.push(Span::styled(" ● ", Style::default().fg(theme().green)));
             spans.push(Span::raw(app.database_name.clone().unwrap_or_default()));
         }
         (ConnectionState::Disconnected, _) if app.server.is_some() || app.error.is_some() => {
             spans.push(Span::styled(
                 " ● disconnected  ·  Space c reconnect",
-                Style::default().fg(Color::Red),
+                Style::default().fg(theme().red),
             ));
         }
         (ConnectionState::Disconnected, _) => {
@@ -207,8 +253,8 @@ fn draw_explorer(frame: &mut Frame, area: Rect, app: &App) {
         ConnectionState::Disconnected if app.catalog.schemas.is_empty() => vec![
             Line::from(" Not connected"),
             Line::from(""),
-            Line::styled(" Space C  connect", Style::default().fg(Color::DarkGray)),
-            Line::styled(" ?        help", Style::default().fg(Color::DarkGray)),
+            Line::styled(" Space C  connect", Style::default().fg(theme().dark_gray)),
+            Line::styled(" ?        help", Style::default().fg(theme().dark_gray)),
         ],
         ConnectionState::Connecting => vec![Line::from(" Connecting…")],
         ConnectionState::Connected | ConnectionState::Disconnected => app
@@ -223,11 +269,11 @@ fn draw_explorer(frame: &mut Frame, area: Rect, app: &App) {
                 };
                 let style = if app.focus == Focus::Explorer && index == app.explorer_selection {
                     Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Yellow)
+                        .fg(theme().black)
+                        .bg(theme().yellow)
                         .add_modifier(Modifier::BOLD)
                 } else if entry.depth == 2 {
-                    Style::default().fg(Color::Cyan)
+                    Style::default().fg(theme().cyan)
                 } else {
                     Style::default()
                 };
@@ -280,11 +326,11 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &App) {
             let label = query_tab_label(app, index, tab);
             let style = if active {
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
+                    .fg(theme().black)
+                    .bg(theme().yellow)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::LightBlue)
+                Style::default().fg(theme().light_blue)
             };
             [Span::styled(label, style), Span::raw(" ")]
         })
@@ -294,7 +340,21 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &App) {
     if app.mode == Mode::Visual
         && let Some(range) = app.visual_selection_range()
     {
-        apply_visual_selection(&mut highlighted, range);
+        patch_range(
+            &mut highlighted,
+            range,
+            Style::default()
+                .bg(theme().blue)
+                .add_modifier(Modifier::BOLD),
+        );
+    } else if let Some((open, close)) = matching_bracket(&app.query, app.cursor) {
+        let style = Style::default()
+            .fg(theme().yellow)
+            .bg(theme().highlight)
+            .add_modifier(Modifier::BOLD);
+        for position in [open, close] {
+            patch_range(&mut highlighted, position..position + 1, style);
+        }
     }
     let line_count = highlighted.len().max(1);
     let gutter_width = line_count.to_string().len().max(2);
@@ -302,56 +362,147 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &App) {
     let scroll = cursor_line
         .saturating_sub(visible_height)
         .min(line_count.saturating_sub(visible_height));
+    // The statement Space r runs is marked in the gutter when the buffer holds several.
+    let statement_lines = crate::sql::statement::all(&app.query)
+        .filter(|statements| statements.len() > 1)
+        .map(|_| {
+            let statement = crate::sql::statement::current(&app.query, app.cursor);
+            let start = (statement.as_ptr() as usize).saturating_sub(app.query.as_ptr() as usize);
+            let trimmed = statement.trim();
+            let first = start + (statement.len() - statement.trim_start().len());
+            let line_of =
+                |byte: usize| app.query[..byte.min(app.query.len())].matches('\n').count() + 1;
+            line_of(first)..=line_of(first + trimmed.len())
+        });
+    let gutter_columns = gutter_width as u16 + 3;
+    let [gutter_area, text_area] =
+        Layout::horizontal([Constraint::Length(gutter_columns), Constraint::Min(1)])
+            .areas(sql_area);
+    // Long lines scroll sideways so the cursor never leaves the screen.
+    let cursor_x = UnicodeWidthStr::width(before.rsplit('\n').next().unwrap_or_default());
+    let text_width = usize::from(text_area.width.max(1));
+    let horizontal = cursor_x.saturating_sub(text_width - 1);
+    let line_style = |line_number: usize| {
+        if line_number == cursor_line {
+            Style::default().bg(theme().surface)
+        } else {
+            Style::default()
+        }
+    };
+    let gutter = (scroll..(scroll + visible_height).min(line_count))
+        .map(|index| {
+            let line_number = index + 1;
+            let number_style = if line_number == cursor_line {
+                Style::default()
+                    .fg(theme().yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme().dark_gray)
+            };
+            let marker = if statement_lines
+                .as_ref()
+                .is_some_and(|lines| lines.contains(&line_number))
+            {
+                Span::styled("▎ ", Style::default().fg(theme().cyan))
+            } else {
+                Span::styled("│ ", Style::default().fg(theme().dark_gray))
+            };
+            Line::from(vec![
+                Span::styled(format!("{line_number:>gutter_width$} "), number_style),
+                marker,
+            ])
+            .style(line_style(line_number))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(gutter), gutter_area);
     let visible = highlighted
         .into_iter()
         .enumerate()
         .skip(scroll)
         .take(visible_height)
-        .map(|(index, line)| {
-            let is_cursor_line = index + 1 == cursor_line;
-            let number_style = if is_cursor_line {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            let mut spans = vec![
-                Span::styled(format!("{:>gutter_width$} ", index + 1), number_style),
-                Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-            ];
-            spans.extend(line.spans);
-            Line::from(spans).style(if is_cursor_line {
-                Style::default().bg(Color::Rgb(31, 34, 46))
-            } else {
-                Style::default()
-            })
-        })
+        .map(|(index, line)| line.style(line_style(index + 1)))
         .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(visible), sql_area);
-    if app.focus == Focus::Editor && !app.help_visible && !app.overlay_active() {
-        let prefix = &app.query[..app.cursor];
-        let row = prefix
-            .chars()
-            .filter(|character| *character == '\n')
-            .count() as u16;
-        let column = prefix
-            .rsplit('\n')
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .count() as u16;
-        let x = sql_area
-            .x
-            .saturating_add(gutter_width as u16 + 3)
-            .saturating_add(column)
-            .min(sql_area.right().saturating_sub(1));
-        let y = sql_area
-            .y
-            .saturating_add(row.saturating_sub(scroll as u16))
-            .min(sql_area.bottom().saturating_sub(1));
-        frame.set_cursor_position((x, y));
+    frame.render_widget(
+        Paragraph::new(visible).scroll((0, horizontal as u16)),
+        text_area,
+    );
+    if horizontal > 0 {
+        // A marker on the left edge shows the view is scrolled sideways.
+        frame.render_widget(
+            Paragraph::new(Span::styled("‹", Style::default().fg(theme().cyan))),
+            Rect::new(gutter_area.right() - 1, gutter_area.y, 1, 1),
+        );
     }
+    if app.focus == Focus::Editor && !app.help_visible && !app.overlay_active() {
+        frame.set_cursor_position(editor_cursor(app, sql_area));
+    }
+}
+
+/// Where the editor's cursor is on screen, given the editor's text area (gutter included).
+/// The editor and the completion popup both use it, so they always agree.
+fn editor_cursor(app: &App, sql_area: Rect) -> (u16, u16) {
+    let before = &app.query[..app.cursor];
+    let cursor_line = before.matches('\n').count() + 1;
+    let line_count = app.query.matches('\n').count() + 1;
+    let gutter_columns = line_count.to_string().len().max(2) as u16 + 3;
+    let visible_height = sql_area.height.max(1) as usize;
+    let scroll = cursor_line
+        .saturating_sub(visible_height)
+        .min(line_count.saturating_sub(visible_height));
+    let text_width = usize::from(sql_area.width.saturating_sub(gutter_columns).max(1));
+    let cursor_x = UnicodeWidthStr::width(before.rsplit('\n').next().unwrap_or_default());
+    let horizontal = cursor_x.saturating_sub(text_width - 1);
+    let x = (sql_area.x + gutter_columns)
+        .saturating_add((cursor_x - horizontal) as u16)
+        .min(sql_area.right().saturating_sub(1));
+    let y = sql_area
+        .y
+        .saturating_add((cursor_line - 1).saturating_sub(scroll) as u16)
+        .min(sql_area.bottom().saturating_sub(1));
+    (x, y)
+}
+
+/// The bracket at or just before the cursor and its partner, as byte offsets.
+fn matching_bracket(text: &str, cursor: usize) -> Option<(usize, usize)> {
+    let at = |position: usize| text[position..].chars().next();
+    let position = [Some(cursor), cursor.checked_sub(1)]
+        .into_iter()
+        .flatten()
+        .find(|position| {
+            text.is_char_boundary(*position) && matches!(at(*position), Some('(' | ')' | '[' | ']'))
+        })?;
+    let bracket = at(position)?;
+    let (open, close, forward) = match bracket {
+        '(' => ('(', ')', true),
+        '[' => ('[', ']', true),
+        ')' => ('(', ')', false),
+        _ => ('[', ']', false),
+    };
+    let mut depth = 0usize;
+    if forward {
+        for (offset, character) in text[position..].char_indices() {
+            if character == open {
+                depth += 1;
+            } else if character == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((position, position + offset));
+                }
+            }
+        }
+    } else {
+        for (index, character) in text[..=position].char_indices().rev() {
+            if character == close {
+                depth += 1;
+            } else if character == open {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((index, position));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn query_tab_label(app: &App, index: usize, tab: &QueryTab) -> String {
@@ -400,17 +551,26 @@ fn editor_areas(area: Rect) -> (Rect, Rect) {
     (sections[0], sections[2])
 }
 
-fn apply_visual_selection(lines: &mut [Line<'static>], range: std::ops::Range<usize>) {
+/// Patches `style` onto the characters in the byte `range` of the highlighted buffer.
+fn patch_range(lines: &mut [Line<'static>], range: std::ops::Range<usize>, style: Style) {
     let mut byte_index = 0;
     for line in lines {
+        let line_length = line
+            .spans
+            .iter()
+            .map(|span| span.content.len())
+            .sum::<usize>();
+        if byte_index + line_length < range.start || byte_index >= range.end {
+            byte_index += line_length + 1;
+            continue;
+        }
         let mut rendered = Vec::new();
         for span in std::mem::take(&mut line.spans) {
             for character in span.content.chars() {
-                let selected = range.contains(&byte_index);
                 rendered.push(Span::styled(
                     character.to_string(),
-                    if selected {
-                        span.style.bg(Color::Blue).add_modifier(Modifier::BOLD)
+                    if range.contains(&byte_index) {
+                        span.style.patch(style)
                     } else {
                         span.style
                     },
@@ -437,6 +597,10 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let position = app.result.as_ref().map_or_else(String::new, |result| {
+        if app.result_report.is_some() {
+            return "  ·  query plan report (text, not rows)  ·  Enter opens  ·  y copies all"
+                .into();
+        }
         if result.columns.is_empty() {
             return String::new();
         }
@@ -467,20 +631,35 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
             .map_or((error.as_str(), None), |(message, hint)| {
                 (message, Some(hint))
             });
-        lines.push(Line::styled(
-            message.to_owned(),
-            Style::default().fg(Color::Red),
-        ));
+        let mut message_lines = message.lines();
+        lines.extend(
+            message_lines
+                .next()
+                .map(|first| Line::styled(first.to_owned(), Style::default().fg(theme().red))),
+        );
+        // Following lines carry the error position: a source line and a caret.
+        lines.extend(message_lines.map(|line| {
+            Line::styled(
+                line.to_owned(),
+                if line.trim() == "^" || line.trim_start().starts_with('^') {
+                    Style::default()
+                        .fg(theme().red)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme().gray)
+                },
+            )
+        }));
         if let Some(hint) = hint {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
                 Span::styled(
                     "Hint ",
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(theme().yellow)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(hint.to_owned(), Style::default().fg(Color::Yellow)),
+                Span::styled(hint.to_owned(), Style::default().fg(theme().yellow)),
             ]));
         }
         frame.render_widget(
@@ -495,7 +674,7 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
                 Line::from("Running…"),
                 Line::styled(
                     "Ctrl-C cancels the query",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme().dark_gray),
                 ),
             ])
             .block(block),
@@ -508,7 +687,7 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
             // The row below the shrunken results panel.
             let filter_area = Rect::new(area.x, area.bottom() - 1, area.width, 1);
             let mut spans = vec![
-                Span::styled(" / ", Style::default().fg(Color::Black).bg(Color::Yellow)),
+                Span::styled(" / ", Style::default().fg(theme().black).bg(theme().yellow)),
                 Span::raw(format!(" {}", app.result_filter)),
             ];
             spans.push(Span::styled(
@@ -517,7 +696,7 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
                 } else {
                     "   / edit  •  Esc clear"
                 },
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme().dark_gray),
             ));
             frame.render_widget(Paragraph::new(Line::from(spans)), filter_area);
             if app.result_filter_editing {
@@ -533,7 +712,7 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
         if !result.columns.is_empty() && result.rows.is_empty() && app.result_total_rows > 0 {
             frame.render_widget(
                 Paragraph::new(format!("No rows match “{}”", app.result_filter))
-                    .style(Style::default().fg(Color::DarkGray))
+                    .style(Style::default().fg(theme().dark_gray))
                     .block(block.padding(Padding::uniform(1))),
                 area,
             );
@@ -549,65 +728,96 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
                     "{message}\nCompleted in {}ms",
                     result.elapsed.as_millis()
                 ))
-                .style(Style::default().fg(Color::Green))
+                .style(Style::default().fg(theme().green))
                 .block(block.padding(Padding::uniform(1))),
                 area,
             );
             return;
         }
-        let start_column = app.result_column.saturating_sub(1);
-        let available = area.width.saturating_sub(7) as usize;
-        let mut used = 0;
-        let mut end_column = start_column;
-        let mut widths = vec![Constraint::Length(5)];
-        while end_column < result.columns.len() {
+        // Widths come from a sample so a 10,000-row result does not rescan every frame;
+        // a single-column result (EXPLAIN plans, long text) gets the full width.
+        let column_width = |column: usize| {
             let content_width = result
                 .rows
                 .iter()
-                .filter_map(|row| row.get(end_column))
-                .map(|value| value.chars().count())
+                .take(500)
+                .filter_map(|row| row.get(column))
+                .map(|value| crate::results::on_screen(value).chars().count())
                 .max()
                 .unwrap_or(0);
-            let width = result.columns[end_column]
+            let limit = if result.columns.len() == 1 {
+                usize::from(area.width).saturating_sub(10).max(24)
+            } else {
+                40
+            };
+            result.columns[column]
                 .chars()
                 .count()
+                .saturating_add(2)
                 .max(content_width)
-                .clamp(6, 24)
-                + 2;
+                .clamp(6, limit)
+                + 2
+        };
+        let start_column = app.result_column.saturating_sub(1);
+        // The first column (usually the id) stays visible while scrolling right.
+        let mut visible_columns = Vec::new();
+        let mut used = 0;
+        if start_column > 0 {
+            used += column_width(0);
+            visible_columns.push(0);
+        }
+        let available = area.width.saturating_sub(7) as usize;
+        let mut end_column = start_column;
+        while end_column < result.columns.len() {
+            let width = column_width(end_column);
             if used + width > available && end_column > start_column {
                 break;
             }
             used += width;
-            widths.push(Constraint::Length(width as u16));
+            visible_columns.push(end_column);
             end_column += 1;
         }
+        let mut widths = vec![Constraint::Length(5)];
+        widths.extend(
+            visible_columns
+                .iter()
+                .map(|column| Constraint::Length(column_width(*column) as u16)),
+        );
+        let hidden_left = start_column.saturating_sub(1);
+        let hidden_right = result.columns.len() - end_column;
+        let scroll_hint = match (hidden_left, hidden_right) {
+            (0, 0) => String::new(),
+            (left, 0) => format!("  ◀ {left} more"),
+            (0, right) => format!("  {right} more ▶"),
+            (left, right) => format!("  ◀ {left} · {right} more ▶"),
+        };
+        let block = panel_block(
+            &format!("Results{position}{scroll_hint}"),
+            app.focus == Focus::Results,
+        );
         let header = Row::new(
-            std::iter::once(Cell::from("#")).chain(
-                result.columns[start_column..end_column]
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, value)| {
-                        let arrow = match app.result_sort {
-                            Some((column, crate::results::SortDirection::Ascending))
-                                if column == start_column + offset =>
-                            {
-                                " ▲"
-                            }
-                            Some((column, crate::results::SortDirection::Descending))
-                                if column == start_column + offset =>
-                            {
-                                " ▼"
-                            }
-                            _ => "",
-                        };
-                        Cell::from(format!("{value}{arrow}"))
-                    }),
-            ),
+            std::iter::once(Cell::from("#")).chain(visible_columns.iter().map(|&column| {
+                let value = &result.columns[column];
+                let arrow = match app.result_sort {
+                    Some((sorted, crate::results::SortDirection::Ascending))
+                        if sorted == column =>
+                    {
+                        " ▲"
+                    }
+                    Some((sorted, crate::results::SortDirection::Descending))
+                        if sorted == column =>
+                    {
+                        " ▼"
+                    }
+                    _ => "",
+                };
+                Cell::from(format!("{value}{arrow}"))
+            })),
         )
         .style(
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(theme().black)
+                .bg(theme().cyan)
                 .add_modifier(Modifier::BOLD),
         );
         let visible_height = area.height.saturating_sub(3) as usize;
@@ -622,31 +832,28 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
             .take(visible_height)
             .map(|(row_index, row)| {
                 let number = Cell::from((row_index + 1).to_string())
-                    .style(Style::default().fg(Color::DarkGray));
-                let cells =
-                    row[start_column..end_column]
-                        .iter()
-                        .enumerate()
-                        .map(|(offset, value)| {
-                            let column_index = start_column + offset;
-                            let style = if row_index == app.result_row
-                                && column_index == app.result_column
-                            {
+                    .style(Style::default().fg(theme().dark_gray));
+                let cells = visible_columns.iter().filter_map(|&column_index| {
+                    let value = row.get(column_index)?;
+                    Some({
+                        let style =
+                            if row_index == app.result_row && column_index == app.result_column {
                                 Style::default()
-                                    .fg(Color::Black)
-                                    .bg(Color::Yellow)
+                                    .fg(theme().black)
+                                    .bg(theme().yellow)
                                     .add_modifier(Modifier::BOLD)
                             } else if row_index == app.result_row {
-                                Style::default().bg(Color::Rgb(45, 48, 60))
-                            } else if value == "NULL" {
+                                Style::default().bg(theme().highlight)
+                            } else if value == crate::results::NULL {
                                 Style::default()
-                                    .fg(Color::DarkGray)
+                                    .fg(theme().dark_gray)
                                     .add_modifier(Modifier::ITALIC)
                             } else {
                                 Style::default()
                             };
-                            Cell::from(value.as_str()).style(style)
-                        });
+                        Cell::from(crate::results::on_screen(value)).style(style)
+                    })
+                });
                 Row::new(std::iter::once(number).chain(cells))
             });
         frame.render_widget(
@@ -659,11 +866,11 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         frame.render_widget(
             Paragraph::new(if app.keymap == crate::app::Keymap::Standard {
-                "No results yet  ·  Press Ctrl-Enter to run SQL"
+                "No results yet  ·  Press F5 (or Ctrl-Enter) to run SQL"
             } else {
-                "No results yet  ·  Press Space then r to run SQL"
+                "No results yet  ·  Press Space then r (or F5) to run SQL"
             })
-            .style(Style::default().fg(Color::DarkGray))
+            .style(Style::default().fg(theme().dark_gray))
             .block(block),
             area,
         );
@@ -690,11 +897,11 @@ fn draw_table_inspector(frame: &mut Frame, area: Rect, app: &App) {
             .flat_map(|(section, label)| {
                 let style = if app.inspector_section == section {
                     Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Yellow)
+                        .fg(theme().black)
+                        .bg(theme().yellow)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::Cyan)
+                    Style::default().fg(theme().cyan)
                 };
                 [Span::styled(label, style), Span::raw(" ")]
             })
@@ -712,11 +919,11 @@ fn draw_table_inspector(frame: &mut Frame, area: Rect, app: &App) {
         InspectorSection::Overview => {
             let overview = vec![
                 Line::from(vec![
-                    Span::styled("Qualified name  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("Qualified name  ", Style::default().fg(theme().dark_gray)),
                     Span::styled(
                         format!("{}.{}", details.schema, details.name),
                         Style::default()
-                            .fg(Color::Yellow)
+                            .fg(theme().yellow)
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]),
@@ -742,7 +949,7 @@ fn draw_table_inspector(frame: &mut Frame, area: Rect, app: &App) {
                     Block::default()
                         .title(" PostgreSQL Storage ")
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::DarkGray))
+                        .border_style(Style::default().fg(theme().dark_gray))
                         .padding(Padding::uniform(1)),
                 ),
                 sections[1],
@@ -752,8 +959,8 @@ fn draw_table_inspector(frame: &mut Frame, area: Rect, app: &App) {
             let header = Row::new(["#", "Column", "Type", "Null", "Key", "Default", "Comment"])
                 .style(
                     Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
+                        .fg(theme().black)
+                        .bg(theme().cyan)
                         .add_modifier(Modifier::BOLD),
                 );
             let rows = details.columns.iter().enumerate().map(|(index, column)| {
@@ -792,8 +999,8 @@ fn draw_table_inspector(frame: &mut Frame, area: Rect, app: &App) {
         InspectorSection::Constraints => {
             let header = Row::new(["Type", "Name", "Definition"]).style(
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .fg(theme().black)
+                    .bg(theme().cyan)
                     .add_modifier(Modifier::BOLD),
             );
             let rows = details.constraints.iter().map(|constraint| {
@@ -820,8 +1027,8 @@ fn draw_table_inspector(frame: &mut Frame, area: Rect, app: &App) {
         InspectorSection::Indexes => {
             let header = Row::new(["Index", "PostgreSQL definition"]).style(
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .fg(theme().black)
+                    .bg(theme().cyan)
                     .add_modifier(Modifier::BOLD),
             );
             let rows = details
@@ -840,8 +1047,11 @@ fn draw_table_inspector(frame: &mut Frame, area: Rect, app: &App) {
 
 fn metric_line(label: &str, value: String) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{label:<18}"), Style::default().fg(Color::DarkGray)),
-        Span::styled(value, Style::default().fg(Color::LightBlue)),
+        Span::styled(
+            format!("{label:<18}"),
+            Style::default().fg(theme().dark_gray),
+        ),
+        Span::styled(value, Style::default().fg(theme().light_blue)),
     ])
 }
 
@@ -855,45 +1065,61 @@ fn draw_completion(frame: &mut Frame, editor_area: Rect, app: &App) {
     }
     let editor_area = editor_areas(editor_area).1;
     let selected_completion = app.completion_index.min(candidates.len().saturating_sub(1));
-    let before = &app.query[..app.cursor];
-    let row = before.bytes().filter(|byte| *byte == b'\n').count() as u16;
-    let column = before
-        .rsplit('\n')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .count() as u16;
-    let width = candidates
+    let (cursor_x, cursor_y) = editor_cursor(app, editor_area);
+    let functions = app.function_signatures();
+    let details = candidates
         .iter()
-        .map(|item| item.len())
+        .map(|candidate| crate::sql::completion::detail(candidate, &functions))
+        .collect::<Vec<_>>();
+    let name_width = candidates
+        .iter()
+        .map(|item| item.chars().count())
         .max()
         .unwrap_or(10)
-        .max(18) as u16
-        + 4;
-    let width = width.max(50);
+        .max(18);
+    let detail_width = details
+        .iter()
+        .flatten()
+        .map(|detail| detail.chars().count() + 2)
+        .max()
+        .unwrap_or(0);
+    let width = ((name_width + detail_width + 4) as u16)
+        .max(50)
+        .min(editor_area.width);
     let height = candidates.len() as u16 + 2;
-    let x = editor_area
-        .x
-        .saturating_add(column + 1)
-        .min(editor_area.right().saturating_sub(width));
-    let y = editor_area
-        .y
-        .saturating_add(row + 2)
-        .min(editor_area.bottom().saturating_sub(height));
+    let x = cursor_x.min(editor_area.right().saturating_sub(width));
+    // Below the cursor's line, or above it when there is no room, never covering it.
+    let y = if cursor_y + 1 + height <= editor_area.bottom() {
+        cursor_y + 1
+    } else if cursor_y >= editor_area.y + height {
+        cursor_y - height
+    } else {
+        editor_area.bottom().saturating_sub(height)
+    };
     let popup = Rect::new(x, y, width.min(editor_area.width), height);
-    frame.render_widget(Clear, popup);
+    clear(frame, popup);
     let lines = candidates
         .iter()
         .enumerate()
         .map(|(index, candidate)| {
-            Line::styled(
-                format!(" {candidate}"),
-                if index == selected_completion {
-                    Style::default().fg(Color::Black).bg(Color::Yellow)
-                } else {
-                    Style::default()
-                },
-            )
+            let selected = index == selected_completion;
+            let style = if selected {
+                Style::default().fg(theme().black).bg(theme().yellow)
+            } else {
+                Style::default()
+            };
+            let mut spans = vec![Span::styled(format!(" {candidate:<name_width$}"), style)];
+            if let Some(detail) = &details[index] {
+                spans.push(Span::styled(
+                    format!("  {detail}"),
+                    if selected {
+                        style
+                    } else {
+                        Style::default().fg(theme().dim)
+                    },
+                ));
+            }
+            Line::from(spans)
         })
         .collect::<Vec<_>>();
     frame.render_widget(
@@ -901,7 +1127,7 @@ fn draw_completion(frame: &mut Frame, editor_area: Rect, app: &App) {
             Block::default()
                 .title(" Completion · C-Space open · C-n/p move · Enter ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(theme().cyan)),
         ),
         popup,
     );
@@ -916,9 +1142,11 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
             .clone()
             .unwrap_or_else(|| "CONNECTED".into()),
     };
+    // A fresh message (e.g. "Copied …") wins over the result summary so it is never cut off.
     let details = app
         .result
         .as_ref()
+        .filter(|_| app.status_message.is_none())
         .map(|result| {
             format!(
                 " │ {} │ {}ms",
@@ -937,14 +1165,16 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         "which-key  •  Esc cancel"
     } else if app.error.is_some() && app.focus == Focus::Results {
         "y Copy PostgreSQL error"
+    } else if app.result_report.is_some() && app.focus == Focus::Results {
+        "Enter Open report  •  y Copy report"
     } else if app.inspector.is_some() && app.focus == Focus::Results {
         "[/] Sections  •  p Preview  •  yy Schema  •  ya AI prompt"
     } else if app.focus == Focus::Results {
-        "Enter View  •  s Sort  •  / Filter  •  x Export  •  y/yy Copy  •  e/dd Edit"
+        "Enter Cell  •  r Row  •  s Sort  •  / Filter  •  x Export  •  y/yy/yc Copy  •  e/dd Edit"
     } else if app.focus == Focus::Explorer {
         "Enter Open / preview rows  •  s Structure  •  : Commands  •  ? Help"
     } else if app.keymap == crate::app::Keymap::Standard {
-        "Ctrl-Enter Run  •  Ctrl-P Commands  •  Ctrl-S Save  •  Ctrl-Z Undo  •  F1 Help"
+        "F5 Run  •  Ctrl-P Commands  •  Ctrl-S Save  •  Ctrl-Z Undo  •  F1 Help"
     } else if app.mode == Mode::Insert {
         "Esc Normal  •  type to edit"
     } else if app.mode == Mode::Visual {
@@ -956,7 +1186,10 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         .status_message
         .as_deref()
         .map_or_else(String::new, |message| format!(" │ {message}"));
-    let mode = format!(" {} ", app.mode_label());
+    let mode = match app.keymap {
+        crate::app::Keymap::Vim => format!(" VIM {} ", app.mode_label()),
+        crate::app::Keymap::Standard => format!(" STANDARD {} ", app.mode_label()),
+    };
     let left = format!(" {connection}{details}{message}");
     let used = mode.chars().count() + left.chars().count() + 4;
     // Narrow terminals drop the hint rather than running it into the status text.
@@ -972,22 +1205,36 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(
                 mode,
                 Style::default()
-                    .fg(Color::Black)
+                    .fg(theme().black)
                     .bg(match app.mode {
-                        Mode::Normal => Color::LightBlue,
-                        Mode::Insert => Color::Green,
-                        Mode::Visual => Color::Magenta,
+                        Mode::Normal => theme().light_blue,
+                        Mode::Insert => theme().green,
+                        Mode::Visual => theme().magenta,
                     })
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("{left}{}{hint} ", " ".repeat(gap)),
-                Style::default().fg(Color::Gray).bg(Color::Rgb(35, 38, 52)),
+                Style::default().fg(theme().gray).bg(theme().raised),
             ),
         ])),
         area,
     );
 }
+
+/// What follows `d`, `c` or `y` in the editor.
+const MOTIONS: &[(&str, &str)] = &[
+    ("d/c/y", "the whole line (same key again)"),
+    ("w", "to the next word"),
+    ("e", "to the end of the word"),
+    ("b", "back a word"),
+    ("iw", "the word under the cursor"),
+    ("aw", "the word and its space"),
+    ("$", "to the end of the line"),
+    ("0", "to the start of the line"),
+    ("G", "to the last line"),
+    ("gg", "to the first line"),
+];
 
 fn draw_which_key(frame: &mut Frame, app: &App) {
     if app.help_visible || app.overlay_active() {
@@ -1003,6 +1250,9 @@ fn draw_which_key(frame: &mut Frame, app: &App) {
                 ("n", "new query"),
                 ("r", "run statement"),
                 ("R", "run buffer transaction"),
+                ("x", "explain query plan"),
+                ("X", "explain analyze (reads)"),
+                ("t", "theme"),
                 ("e", "toggle explorer"),
                 ("d", "+database"),
                 ("f", "+find"),
@@ -1016,6 +1266,7 @@ fn draw_which_key(frame: &mut Frame, app: &App) {
                 ("f", "saved queries"),
                 ("h", "history"),
                 ("t", "tables"),
+                ("g", "commands & settings"),
                 ("s", "save as"),
             ],
         ),
@@ -1027,9 +1278,14 @@ fn draw_which_key(frame: &mut Frame, app: &App) {
                 ("d", "close query tab"),
             ],
         ),
-        'D' => (" Leader › database ", &[("v", "visualize schema")]),
+        'D' => (
+            " Leader › database ",
+            &[("v", "visualize schema"), ("h", "health check")],
+        ),
         'd' if app.focus == Focus::Results => (" Delete result ", &[("d", "delete row safely")]),
-        'd' => (" Delete ", &[("d", "delete line")]),
+        'd' => (" Delete ", MOTIONS),
+        'c' => (" Change ", MOTIONS),
+        'y' if app.focus == Focus::Editor => (" Yank ", MOTIONS),
         'y' if app.inspector.is_some() => (
             " Yank table ",
             &[
@@ -1042,6 +1298,7 @@ fn draw_which_key(frame: &mut Frame, app: &App) {
             " Go to ",
             &[
                 ("g", "first line"),
+                ("c", "then c: comment line"),
                 ("t", "next tab"),
                 ("T", "previous tab"),
             ],
@@ -1057,7 +1314,7 @@ fn draw_which_key(frame: &mut Frame, app: &App) {
         width,
         height.min(frame_area.height.saturating_sub(1)),
     );
-    frame.render_widget(Clear, area);
+    clear(frame, area);
     let lines = bindings
         .iter()
         .map(|(key, description)| {
@@ -1065,10 +1322,10 @@ fn draw_which_key(frame: &mut Frame, app: &App) {
                 Span::styled(
                     format!(" {key:<4}"),
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(theme().yellow)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(*description, Style::default().fg(Color::Gray)),
+                Span::styled(*description, Style::default().fg(theme().gray)),
             ])
         })
         .collect::<Vec<_>>();
@@ -1077,7 +1334,7 @@ fn draw_which_key(frame: &mut Frame, app: &App) {
             Block::default()
                 .title(title)
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::LightBlue)),
+                .border_style(Style::default().fg(theme().light_blue)),
         ),
         area,
     );
@@ -1088,7 +1345,7 @@ fn draw_save_dialog(frame: &mut Frame, app: &App) {
         return;
     };
     let area = centered_fixed(68, 8, frame.area());
-    frame.render_widget(Clear, area);
+    clear(frame, area);
     let block = Block::default()
         .title(if dialog.save_as {
             " Save query as "
@@ -1097,11 +1354,11 @@ fn draw_save_dialog(frame: &mut Frame, app: &App) {
         })
         .title_style(
             Style::default()
-                .fg(Color::Yellow)
+                .fg(theme().yellow)
                 .add_modifier(Modifier::BOLD),
         )
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow))
+        .border_style(Style::default().fg(theme().yellow))
         .padding(Padding::uniform(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1113,18 +1370,18 @@ fn draw_save_dialog(frame: &mut Frame, app: &App) {
     .split(inner);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(Color::Cyan)),
+            Span::styled("> ", Style::default().fg(theme().cyan)),
             Span::raw(&dialog.input),
         ])),
         rows[0],
     );
     frame.render_widget(
         Paragraph::new("Stored for this database and mirrored to the project queries directory")
-            .style(Style::default().fg(Color::DarkGray)),
+            .style(Style::default().fg(theme().dark_gray)),
         rows[1],
     );
     frame.render_widget(
-        Paragraph::new("Enter save  •  Esc cancel").style(Style::default().fg(Color::LightBlue)),
+        Paragraph::new("Enter save  •  Esc cancel").style(Style::default().fg(theme().light_blue)),
         rows[2],
     );
     frame.set_cursor_position((
@@ -1143,12 +1400,16 @@ fn draw_close_tab_dialog(frame: &mut Frame, app: &App) {
         return;
     };
     let area = close_dialog_area(frame.area());
-    frame.render_widget(Clear, area);
+    clear(frame, area);
     let block = Block::default()
         .title(" Close query tab? ")
-        .title_style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+        .title_style(
+            Style::default()
+                .fg(theme().red)
+                .add_modifier(Modifier::BOLD),
+        )
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Red))
+        .border_style(Style::default().fg(theme().red))
         .padding(Padding::uniform(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1166,7 +1427,7 @@ fn draw_close_tab_dialog(frame: &mut Frame, app: &App) {
         Paragraph::new(vec![
             Line::styled(name, Style::default().add_modifier(Modifier::BOLD)),
             Line::from(""),
-            Line::styled(warning, Style::default().fg(Color::Yellow)),
+            Line::styled(warning, Style::default().fg(theme().yellow)),
         ])
         .wrap(Wrap { trim: false }),
         inner,
@@ -1175,8 +1436,8 @@ fn draw_close_tab_dialog(frame: &mut Frame, app: &App) {
     frame.render_widget(
         Paragraph::new(" [ Cancel ] ").style(
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(theme().black)
+                .bg(theme().cyan)
                 .add_modifier(Modifier::BOLD),
         ),
         cancel,
@@ -1184,46 +1445,131 @@ fn draw_close_tab_dialog(frame: &mut Frame, app: &App) {
     frame.render_widget(
         Paragraph::new(" [ Close tab ] ").style(
             Style::default()
-                .fg(Color::White)
-                .bg(Color::Red)
+                .fg(theme().white)
+                .bg(theme().red)
                 .add_modifier(Modifier::BOLD),
         ),
         confirm,
     );
 }
 
+/// Confirmation before SQL that deletes or rewrites data: a severity banner, the reasons as a
+/// list, the highlighted SQL, and the two choices as buttons.
 fn draw_confirmation_dialog(frame: &mut Frame, app: &App) {
+    use crate::app::ConfirmationKind;
     let Some(dialog) = &app.confirmation_dialog else {
         return;
     };
-    let area = centered_fixed(84, 15, frame.area());
-    frame.render_widget(Clear, area);
-    let sql = dialog
-        .sql
-        .lines()
-        .take(6)
-        .map(|line| Line::styled(line.to_owned(), Style::default().fg(Color::LightBlue)))
-        .collect::<Vec<_>>();
-    let mut lines = vec![Line::from(dialog.message.clone()), Line::from("")];
-    lines.extend(sql);
-    lines.extend([
-        Line::from(""),
-        Line::styled(
-            "Enter confirm  •  Esc cancel",
+    let accent = if dialog.severe {
+        theme().red
+    } else {
+        theme().yellow
+    };
+    let (badge, confirm) = match dialog.kind {
+        ConfirmationKind::OpenDeleteSql => (" REVIEW ", " Enter  Open in a new tab "),
+        _ if dialog.severe => (" DESTRUCTIVE ", " Enter  Run it anyway "),
+        _ => (" WRITES DATA ", " Enter  Run it "),
+    };
+    const SQL_LINES: usize = 8;
+    let sql_lines = dialog.sql.trim().lines().count();
+    let reasons = dialog.message.lines().collect::<Vec<_>>();
+    let more = usize::from(sql_lines > SQL_LINES);
+    let height = (reasons.len() + sql_lines.min(SQL_LINES) + more + 10) as u16;
+    let area = centered_fixed(88, height, frame.area());
+    clear(frame, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(accent))
+        .title(Span::styled(
+            badge,
             Style::default()
-                .fg(Color::Yellow)
+                .fg(theme().black)
+                .bg(accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::default().bg(theme().surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = vec![
+        Line::default(),
+        Line::from(vec![
+            Span::styled(
+                "  ⚠  ",
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                dialog.title.clone(),
+                Style::default()
+                    .fg(theme().white)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::styled(
+            app.server
+                .as_ref()
+                .map(|server| format!("     on {}", server.endpoint))
+                .unwrap_or_default(),
+            Style::default().fg(theme().dim),
+        ),
+        Line::default(),
+    ];
+    for reason in &reasons {
+        let (bullet, style) =
+            if reason.starts_with("The buffer runs") || reason.starts_with("Mantra found") {
+                ("     ", Style::default().fg(theme().dim))
+            } else {
+                ("  •  ", Style::default().fg(theme().fg))
+            };
+        lines.push(Line::from(vec![
+            Span::styled(bullet, Style::default().fg(accent)),
+            Span::styled((*reason).to_owned(), style),
+        ]));
+    }
+    lines.push(Line::default());
+    let gutter = Span::styled("  ▎ ", Style::default().fg(accent));
+    for line in crate::sql::highlight::lines(dialog.sql.trim())
+        .into_iter()
+        .take(SQL_LINES)
+    {
+        let mut spans = vec![gutter.clone()];
+        spans.extend(line.spans);
+        lines.push(Line::from(spans));
+    }
+    if sql_lines > SQL_LINES {
+        lines.push(Line::from(vec![
+            gutter.clone(),
+            Span::styled(
+                format!("… {} more lines", sql_lines - SQL_LINES),
+                Style::default().fg(theme().dim),
+            ),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+
+    // Buttons on the last row: the safe choice first and outlined, the risky one filled.
+    let row = Rect::new(inner.x, inner.bottom().saturating_sub(2), inner.width, 1);
+    let cancel = " Esc  Cancel ";
+    let buttons = Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            cancel,
+            Style::default()
+                .fg(theme().white)
+                .bg(theme().raised)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("   "),
+        Span::styled(
+            confirm,
+            Style::default()
+                .fg(theme().black)
+                .bg(accent)
                 .add_modifier(Modifier::BOLD),
         ),
     ]);
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .title(format!(" {} ", dialog.title))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow)),
-        ),
-        area,
-    );
+    frame.render_widget(Paragraph::new(buttons), row);
 }
 
 fn close_dialog_area(area: Rect) -> Rect {
@@ -1242,354 +1588,455 @@ fn contains(area: Rect, column: u16, row: u16) -> bool {
     column >= area.x && column < area.right() && row >= area.y && row < area.bottom()
 }
 
+/// One finder for every list: fuzzy input on top, ranked rows with highlighted matches and
+/// right-aligned details, an SQL preview where it helps, and a single footer of hints.
 fn draw_finder(frame: &mut Frame, app: &App) {
     let Some(finder) = &app.finder else {
         return;
     };
-    let matches = app.finder_matches();
-    let title = match finder.kind {
-        FinderKind::SavedQueries => " Saved queries · <leader>ff ",
-        FinderKind::History => " Query history · <leader>fh ",
-        FinderKind::Tables => " Tables · <leader>ft ",
-        FinderKind::Commands | FinderKind::Connections | FinderKind::EditingStyle => {
-            draw_list_picker(frame, app, finder, &matches);
-            return;
-        }
+    let palette_keys = if app.keymap == crate::app::Keymap::Vim {
+        "Ctrl-Shift-P · :"
+    } else {
+        "Ctrl-P"
     };
-    let area = centered_rect(82, 76, frame.area());
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .title(title)
-        .title_style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .padding(Padding::uniform(1));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let sections = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Percentage(42),
-        Constraint::Min(4),
-        Constraint::Length(1),
-    ])
-    .split(inner);
-
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("Find  ", Style::default().fg(Color::Cyan)),
-            Span::raw(&finder.input),
-        ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
-        sections[0],
-    );
-
-    let visible_rows = sections[1].height.max(1) as usize;
-    let start = finder
-        .selected
-        .saturating_sub(visible_rows.saturating_sub(1));
-    let lines = matches
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(visible_rows)
-        .map(|(match_index, item_index)| {
-            let item = &finder.items[*item_index];
-            Line::styled(
-                format!(" {}", item.label()),
-                if match_index == finder.selected {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                },
-            )
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        Paragraph::new(if lines.is_empty() {
-            vec![Line::styled(
-                " No matching items",
-                Style::default().fg(Color::DarkGray),
-            )]
-        } else {
-            lines
-        })
-        .block(Block::default().title(format!(" {} matches ", matches.len()))),
-        sections[1],
-    );
-
-    let selected_item = matches
-        .get(finder.selected)
-        .and_then(|index| finder.items.get(*index));
-    let preview_title = selected_item.map_or_else(
-        || " SQL preview ".into(),
-        |item| match item {
-            FinderItem::Saved(saved) => format!(
-                " SQL preview · {} · {} ",
-                saved.database_name,
-                std::path::Path::new(&saved.file_path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("query.sql")
-            ),
-            FinderItem::History(entry) => {
-                let status = if entry.success { "success" } else { "failed" };
-                format!(" SQL preview · {status} ")
-            }
-            FinderItem::Table { schema, table } => {
-                format!(" Table inspector · {schema}.{table} ")
-            }
-            FinderItem::Command(_) | FinderItem::Connection(_) | FinderItem::EditingStyle(_) => {
-                String::new()
-            }
-        },
-    );
-    let preview = selected_item.map_or_else(Vec::new, |item| {
-        if let FinderItem::Table { schema, table } = item {
-            return vec![
-                Line::styled(
-                    format!("Open {schema}.{table}"),
-                    Style::default().fg(Color::Cyan),
-                ),
-                Line::from(""),
-                Line::from("Press Enter to inspect columns, constraints, indexes, and storage."),
-            ];
-        }
-        let mut lines = crate::sql::highlight::lines(item.sql());
-        if let FinderItem::History(entry) = item
-            && let Some(error) = &entry.error
-        {
-            lines.push(Line::from(""));
-            lines.push(Line::styled(
-                format!("PostgreSQL: {error}"),
-                Style::default().fg(Color::Red),
-            ));
-        }
-        lines
-    });
-    frame.render_widget(
-        Paragraph::new(preview)
-            .wrap(Wrap { trim: false })
-            .block(Block::default().title(preview_title).borders(Borders::TOP)),
-        sections[2],
-    );
-    frame.render_widget(
-        Paragraph::new("Type to filter  •  Ctrl-n/p or ↑/↓ select  •  Enter open  •  Esc close")
-            .style(Style::default().fg(Color::LightBlue)),
-        sections[3],
-    );
-    frame.set_cursor_position((
-        sections[0]
-            .x
-            .saturating_add(6 + finder.input.chars().count() as u16),
-        sections[0].y,
-    ));
-}
-
-/// Compact picker for commands, connections, and the first-run editing style choice.
-fn draw_list_picker(
-    frame: &mut Frame,
-    app: &App,
-    finder: &crate::app::FinderState,
-    matches: &[usize],
-) {
-    let (title, prompt, footer, width, height) = match finder.kind {
-        FinderKind::Commands => (
-            " Commands ",
-            "> ",
-            "Type to filter  •  ↑/↓ select  •  Enter run  •  Esc close",
-            70,
-            60,
+    let matches = app.finder_matches();
+    let (title, shortcut, placeholder, width, height) = match finder.kind {
+        FinderKind::SavedQueries => (
+            "Saved queries",
+            "Space f f",
+            "search names and SQL…",
+            86,
+            80,
         ),
+        FinderKind::History => ("Query history", "Space f h", "search past queries…", 86, 80),
+        FinderKind::Tables => ("Tables", "Space f t", "search tables and schemas…", 70, 64),
+        FinderKind::Commands => ("Commands", palette_keys, "search every action…", 72, 64),
         FinderKind::Connections => (
-            " Connect to PostgreSQL ",
-            "URL ",
-            "Enter connect  •  ↑/↓ saved  •  Ctrl-D forget  •  Esc close",
+            "Connect to PostgreSQL",
+            "Space C",
+            "paste a connection URL or search saved…",
             80,
             60,
         ),
-        _ => (
-            " Welcome to Mantra — choose how the SQL editor works ",
-            "",
-            "↑/↓ select  •  Enter choose  •  change later from the command palette",
-            74,
-            36,
-        ),
+        FinderKind::EditingStyle => ("Welcome to Mantra", "", "", 70, 40),
+        FinderKind::Theme => ("Theme", "Space t", "search themes…", 60, 50),
     };
     let area = centered_rect(width, height, frame.area());
-    frame.render_widget(Clear, area);
+    clear(frame, area);
     let block = Block::default()
-        .title(title)
-        .title_style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme().rule))
+        .title(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                title,
+                Style::default()
+                    .fg(theme().cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ]))
+        .title(
+            Line::styled(
+                if shortcut.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {shortcut} ")
+                },
+                Style::default().fg(theme().dim),
+            )
+            .right_aligned(),
+        )
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+
     let has_input = finder.kind != FinderKind::EditingStyle;
     let sections = Layout::vertical([
-        Constraint::Length(if has_input { 2 } else { 1 }),
+        Constraint::Length(if has_input { 1 } else { 2 }),
+        Constraint::Length(1),
         Constraint::Min(3),
+        Constraint::Length(1),
         Constraint::Length(1),
     ])
     .split(inner);
+    let rule = |area: Rect| {
+        Paragraph::new("─".repeat(area.width as usize)).style(Style::default().fg(theme().rule))
+    };
+
+    // Input row: prompt, query (passwords masked), and a right-aligned match counter.
     if has_input {
         let shown = if finder.kind == FinderKind::Connections {
             crate::database::connection::without_password(&finder.input)
         } else {
             finder.input.clone()
         };
-        let masked_suffix = if shown.len() < finder.input.trim().len() {
-            " (password hidden)"
+        let counter = if finder.items.is_empty() {
+            String::new()
         } else {
-            ""
+            format!("{}/{}", matches.len(), finder.items.len())
         };
+        let mut spans = vec![Span::styled(
+            "› ",
+            Style::default()
+                .fg(theme().cyan)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if shown.is_empty() {
+            spans.push(Span::styled(placeholder, Style::default().fg(theme().dim)));
+        } else {
+            spans.push(Span::raw(shown.clone()));
+            if shown.len() < finder.input.trim().len() {
+                spans.push(Span::styled(
+                    "  (password hidden)",
+                    Style::default().fg(theme().dim),
+                ));
+            }
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), sections[0]);
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(prompt, Style::default().fg(Color::Cyan)),
-                Span::raw(shown.clone()),
-                Span::styled(masked_suffix, Style::default().fg(Color::DarkGray)),
-            ]))
-            .block(Block::default().borders(Borders::BOTTOM)),
+            Paragraph::new(Line::styled(counter, Style::default().fg(theme().dim)).right_aligned()),
             sections[0],
         );
         frame.set_cursor_position((
             sections[0]
                 .x
-                .saturating_add((prompt.len() + shown.chars().count()) as u16),
+                .saturating_add(2 + shown.chars().count() as u16),
             sections[0].y,
         ));
-    }
-
-    let mut lines = Vec::new();
-    if finder.kind == FinderKind::Connections && finder.items.is_empty() && finder.input.is_empty()
-    {
-        let dim = Style::default().fg(Color::DarkGray);
-        lines.extend([
-            Line::from("No saved connections yet. Paste a connection string, for example:"),
-            Line::from(""),
-            Line::styled("  postgres://user@localhost:5432/app", dim),
-            Line::styled("  postgres://user@db.example.com/app?sslmode=require", dim),
-            Line::styled(
-                "  host=db.tailnet.ts.net dbname=app user=me sslmode=require",
-                dim,
-            ),
-            Line::from(""),
-            Line::from("Passwords are never saved: Mantra asks for them, or reads ~/.pgpass."),
-        ]);
-    } else if finder.kind == FinderKind::Connections
-        && crate::app::looks_like_connection_string(&finder.input)
-    {
-        lines.push(Line::styled(
-            "Press Enter to connect to this connection string",
-            Style::default().fg(Color::Green),
-        ));
     } else {
-        let visible_rows = sections[1].height.max(1) as usize;
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled(
+                    "How should the SQL editor work?",
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    "Switch any time: Ctrl-P, then search \"editing style\".",
+                    Style::default().fg(theme().dim),
+                ),
+            ]),
+            sections[0],
+        );
+    }
+    frame.render_widget(rule(sections[1]), sections[1]);
+
+    // Body: the list, plus an SQL preview beside it (wide) or below it (narrow).
+    let previews = matches!(finder.kind, FinderKind::SavedQueries | FinderKind::History);
+    let body = sections[2];
+    let (list_area, preview_area) = if previews && body.width >= 100 {
+        let columns = Layout::horizontal([
+            Constraint::Percentage(52),
+            Constraint::Length(3),
+            Constraint::Min(20),
+        ])
+        .split(body);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled(" │ ", Style::default().fg(theme().rule));
+                body.height as usize
+            ]),
+            columns[1],
+        );
+        (columns[0], Some(columns[2]))
+    } else if previews {
+        let rows = Layout::vertical([
+            Constraint::Percentage(55),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .split(body);
+        frame.render_widget(rule(rows[1]), rows[1]);
+        (rows[0], Some(rows[2]))
+    } else {
+        (body, None)
+    };
+
+    if let Some(message) = finder_empty_state(finder, &matches) {
+        let top = list_area.height.saturating_sub(message.len() as u16) / 2;
+        let mut lines = vec![Line::from(""); top as usize];
+        lines.extend(message);
+        frame.render_widget(Paragraph::new(lines).centered(), list_area);
+    } else {
+        let visible_rows = list_area.height.max(1) as usize;
         let start = finder
             .selected
             .saturating_sub(visible_rows.saturating_sub(1));
-        for (match_index, item_index) in matches.iter().enumerate().skip(start).take(visible_rows) {
-            let selected = match_index == finder.selected;
-            let style = if selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
+        let lines = matches
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_rows)
+            .map(|(position, index)| {
+                finder_row(
+                    app,
+                    &finder.items[*index],
+                    position == finder.selected,
+                    list_area.width as usize,
+                )
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(lines), list_area);
+    }
+
+    if let Some(preview_area) = preview_area {
+        let selected = matches
+            .get(finder.selected)
+            .and_then(|index| finder.items.get(*index));
+        let mut lines = Vec::new();
+        if let Some(item) = selected {
+            let heading = match item {
+                FinderItem::Saved(saved) => std::path::Path::new(&saved.file_path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("query.sql")
+                    .to_owned(),
+                FinderItem::History(entry) => format!(
+                    "{} · {}",
+                    if entry.success { "succeeded" } else { "failed" },
+                    entry.executed_at
+                ),
+                _ => String::new(),
             };
-            let line = match &finder.items[*item_index] {
-                FinderItem::Command(command) => {
-                    let width = sections[1].width as usize;
-                    let label_width = width.saturating_sub(command.keys.chars().count() + 3);
-                    Line::from(vec![
-                        Span::styled(
-                            format!(" {:<label_width$} ", truncate(command.label, label_width)),
-                            style,
-                        ),
-                        Span::styled(
-                            format!("{} ", command.keys),
-                            if selected {
-                                style
-                            } else {
-                                Style::default().fg(Color::DarkGray)
-                            },
-                        ),
-                    ])
-                }
-                FinderItem::Connection(connection) => Line::from(vec![
-                    Span::styled(format!(" {:<34}", truncate(&connection.name, 34)), style),
-                    Span::styled(
-                        format!(
-                            " {} ",
-                            truncate(
-                                &connection.connection,
-                                (sections[1].width as usize).saturating_sub(38)
-                            )
-                        ),
-                        if selected {
-                            style
-                        } else {
-                            Style::default().fg(Color::DarkGray)
-                        },
-                    ),
-                ]),
-                item => Line::styled(format!(" {}", item.label()), style),
-            };
-            lines.push(line);
+            lines.push(Line::styled(heading, Style::default().fg(theme().dim)));
+            lines.push(Line::from(""));
+            lines.extend(crate::sql::highlight::lines(item.sql()));
+            if let FinderItem::History(entry) = item
+                && let Some(error) = &entry.error
+            {
+                lines.push(Line::from(""));
+                lines.push(Line::styled(
+                    format!("PostgreSQL: {error}"),
+                    Style::default().fg(theme().red),
+                ));
+            }
         }
-        if lines.is_empty() {
-            lines.push(Line::styled(
-                " No matches",
-                Style::default().fg(Color::DarkGray),
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: false }),
+            preview_area,
+        );
+    }
+
+    // Footer: keys in the accent color, labels dimmed.
+    frame.render_widget(rule(sections[3]), sections[3]);
+    let hints: &[(&str, &str)] = match finder.kind {
+        FinderKind::EditingStyle => &[("↑↓", "choose"), ("⏎", "confirm")],
+        FinderKind::Connections => &[
+            ("↑↓", "move"),
+            ("⏎", "connect"),
+            ("^D", "forget"),
+            ("^U", "clear"),
+            ("esc", "close"),
+        ],
+        FinderKind::Commands => &[
+            ("↑↓", "move"),
+            ("⏎", "run"),
+            ("^U", "clear"),
+            ("esc", "close"),
+        ],
+        FinderKind::Theme => &[("↑↓", "preview"), ("⏎", "keep"), ("esc", "revert")],
+        _ => &[
+            ("↑↓", "move"),
+            ("⏎", "open"),
+            ("^U", "clear"),
+            ("esc", "close"),
+        ],
+    };
+    let mut footer = Vec::new();
+    for (key, label) in hints {
+        footer.push(Span::styled(*key, Style::default().fg(theme().cyan)));
+        footer.push(Span::styled(
+            format!(" {label}   "),
+            Style::default().fg(theme().dim),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(footer)), sections[4]);
+}
+
+/// The centered message shown instead of rows, or None when there are rows to show.
+fn finder_empty_state(
+    finder: &crate::app::FinderState,
+    matches: &[usize],
+) -> Option<Vec<Line<'static>>> {
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(theme().dim);
+    if finder.kind == FinderKind::Connections
+        && crate::app::looks_like_connection_string(&finder.input)
+    {
+        return Some(vec![
+            Line::styled("Press Enter to connect", bold.fg(theme().green)),
+            Line::styled("the password, if any, is never saved", dim),
+        ]);
+    }
+    if finder.items.is_empty() && finder.input.is_empty() {
+        return Some(match finder.kind {
+            FinderKind::Connections => vec![
+                Line::styled("No saved connections yet", bold),
+                Line::from(""),
+                Line::styled("Paste one, for example:", dim),
+                Line::styled("postgres://user@localhost:5432/app", dim),
+                Line::styled("postgres://user@db.example.com/app?sslmode=require", dim),
+                Line::styled("host=db.internal dbname=app user=me", dim),
+                Line::from(""),
+                Line::styled("Passwords are asked for, or read from ~/.pgpass", dim),
+            ],
+            FinderKind::SavedQueries => vec![
+                Line::styled("No saved queries yet", bold),
+                Line::styled("Ctrl-S in the editor saves the current query", dim),
+            ],
+            FinderKind::History => vec![
+                Line::styled("No history yet", bold),
+                Line::styled("every query you run is recorded here", dim),
+            ],
+            FinderKind::Tables => vec![
+                Line::styled("No tables in this database", bold),
+                Line::styled("connect to another one with Space C", dim),
+            ],
+            FinderKind::Commands | FinderKind::EditingStyle | FinderKind::Theme => {
+                vec![Line::styled("Nothing here", bold)]
+            }
+        });
+    }
+    matches.is_empty().then(|| {
+        vec![
+            Line::styled("No matches", bold),
+            Line::styled(format!("for “{}”", finder.input.trim()), dim),
+            Line::styled("Ctrl-U clears the search", dim),
+        ]
+    })
+}
+
+/// `▌ title  detail ……… meta`, with fuzzy-matched characters highlighted.
+fn finder_row(app: &App, item: &FinderItem, selected: bool, width: usize) -> Line<'static> {
+    let background = if selected {
+        Style::default().bg(theme().selected_bg)
+    } else {
+        Style::default()
+    };
+    let title = item.title();
+    let detail = item.detail();
+    let meta = item.meta();
+    let hits = app.finder_highlights(&item.search_text());
+    let meta_width = meta.chars().count();
+    // Keep at least 16 columns for the title; drop the meta when it would crowd it.
+    let show_meta = meta_width > 0 && width >= meta_width + 2 + 16 + 2;
+    let mut room = width.saturating_sub(2 + if show_meta { meta_width + 2 } else { 0 });
+
+    let mut spans = vec![if selected {
+        Span::styled("▌ ", background.fg(theme().cyan))
+    } else {
+        Span::raw("  ")
+    }];
+    let title_style = if selected {
+        background.add_modifier(Modifier::BOLD)
+    } else {
+        background
+    };
+    let title_chars = title.chars().count();
+    spans.extend(highlighted(&title, 0, &hits, title_style, &mut room));
+    if !detail.is_empty() && room > 4 {
+        spans.push(Span::styled("  ", background));
+        room -= 2;
+        spans.extend(highlighted(
+            &detail,
+            title_chars + 2,
+            &hits,
+            background.fg(theme().dim),
+            &mut room,
+        ));
+    }
+    if show_meta {
+        spans.push(Span::styled(" ".repeat(room + 2), background));
+        spans.push(Span::styled(
+            meta,
+            background.fg(if selected { theme().gray } else { theme().dim }),
+        ));
+    } else {
+        spans.push(Span::styled(" ".repeat(room), background));
+    }
+    Line::from(spans)
+}
+
+/// Splits `text` into runs of matched and unmatched characters, consuming `room` columns.
+/// `offset` is where `text` starts within the searched string the hit positions refer to.
+fn highlighted(
+    text: &str,
+    offset: usize,
+    hits: &[usize],
+    base: Style,
+    room: &mut usize,
+) -> Vec<Span<'static>> {
+    let total = text.chars().count();
+    let fits = total <= *room;
+    let keep = if fits { total } else { room.saturating_sub(1) };
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut run = String::new();
+    let mut run_hit = false;
+    for (index, character) in text.chars().take(keep).enumerate() {
+        let hit = hits.binary_search(&(offset + index)).is_ok();
+        if hit != run_hit && !run.is_empty() {
+            spans.push(Span::styled(
+                std::mem::take(&mut run),
+                match_style(base, run_hit),
             ));
         }
+        run_hit = hit;
+        run.push(character);
     }
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }),
-        sections[1],
-    );
-    frame.render_widget(
-        Paragraph::new(footer).style(Style::default().fg(Color::LightBlue)),
-        sections[2],
-    );
-    let _ = app;
+    if !fits && *room > 0 {
+        if !run.is_empty() {
+            spans.push(Span::styled(
+                std::mem::take(&mut run),
+                match_style(base, run_hit),
+            ));
+        }
+        run_hit = false;
+        run.push('…');
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, match_style(base, run_hit)));
+    }
+    *room = room.saturating_sub(if fits { total } else { *room });
+    spans
+}
+
+fn match_style(base: Style, hit: bool) -> Style {
+    if hit {
+        base.fg(theme().yellow)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        base
+    }
 }
 
 fn draw_cell_viewer(frame: &mut Frame, app: &App) {
     let Some(viewer) = &app.cell_viewer else {
         return;
     };
+    if let Some(plan) = &viewer.plan {
+        draw_plan_report(frame, plan, viewer.scroll);
+        return;
+    }
     let area = centered_rect(76, 72, frame.area());
-    frame.render_widget(Clear, area);
+    clear(frame, area);
     let block = Block::default()
         .title(format!(" {} ", viewer.title))
         .title_style(
             Style::default()
-                .fg(Color::Yellow)
+                .fg(theme().yellow)
                 .add_modifier(Modifier::BOLD),
         )
         .title_bottom(Line::styled(
             " j/k scroll  •  y copy  •  Esc close ",
-            Style::default().fg(Color::LightBlue),
+            Style::default().fg(theme().light_blue),
         ))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(theme().cyan))
         .padding(Padding::horizontal(1));
     let style = if viewer.raw == crate::results::NULL {
         Style::default()
-            .fg(Color::DarkGray)
+            .fg(theme().dark_gray)
             .add_modifier(Modifier::ITALIC)
     } else {
         Style::default()
@@ -1604,19 +2051,318 @@ fn draw_cell_viewer(frame: &mut Frame, app: &App) {
     );
 }
 
-/// Shortens text to `width` characters, ending with an ellipsis when cut.
-fn truncate(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        text.to_owned()
-    } else if width == 0 {
-        String::new()
-    } else {
-        let mut short = text.chars().take(width - 1).collect::<String>();
-        short.push('…');
-        short
+/// An explained query plan: metric cards on top, then the plan steps with cost bars, then
+/// findings with their fix SQL.
+fn draw_plan_report(frame: &mut Frame, plan: &crate::plan::PlanReport, scroll: u16) {
+    use crate::plan::{ANALYZE_HINT, cost, meaning};
+    let area = centered_rect(86, 84, frame.area());
+    clear(frame, area);
+    let dim = Style::default().fg(theme().dim);
+    let key = Style::default()
+        .fg(theme().cyan)
+        .add_modifier(Modifier::BOLD);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme().rule))
+        .title(Line::from(vec![
+            Span::raw(" "),
+            Span::styled("Query plan", key),
+            Span::raw(" "),
+        ]))
+        .title(
+            Line::styled(
+                if plan.analyzed() {
+                    " EXPLAIN ANALYZE · measured "
+                } else {
+                    " EXPLAIN · estimates "
+                },
+                dim,
+            )
+            .right_aligned(),
+        )
+        .title_bottom(Line::from(vec![
+            Span::raw(" "),
+            Span::styled("j/k", key),
+            Span::styled(" scroll   ", dim),
+            Span::styled("y", key),
+            Span::styled(" copy report   ", dim),
+            Span::styled("f", key),
+            Span::styled(" copy fixes   ", dim),
+            Span::styled("Esc", key),
+            Span::styled(" close ", dim),
+        ]))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [cards, body] = Layout::vertical([Constraint::Length(4), Constraint::Min(1)]).areas(inner);
+
+    // Metric cards.
+    let root_actual = plan.steps.first().and_then(|step| step.actual);
+    let (warnings, notes) = (plan.warnings(), plan.notes());
+    let time_color = |ms: f64| {
+        if ms < 100.0 {
+            theme().green
+        } else if ms < 1_000.0 {
+            theme().yellow
+        } else {
+            theme().red
+        }
+    };
+    let metrics: [(&str, String, Color); 5] = [
+        ("COST", cost(plan.cost), theme().cyan),
+        (
+            "ROWS",
+            match root_actual {
+                Some((rows, _)) => format!("{rows} / ~{}", plan.rows),
+                None => format!("~{}", plan.rows),
+            },
+            theme().white,
+        ),
+        (
+            "TIME",
+            plan.execution_ms
+                .map_or_else(|| "not run".into(), |ms| format!("{ms:.2} ms")),
+            plan.execution_ms.map_or(theme().dim, time_color),
+        ),
+        (
+            "PLAN TIME",
+            plan.planning_ms
+                .map_or_else(|| "—".into(), |ms| format!("{ms:.2} ms")),
+            plan.planning_ms.map_or(theme().dim, time_color),
+        ),
+        (
+            "FINDINGS",
+            match (warnings, notes) {
+                (0, 0) => "✓ none".into(),
+                (0, notes) => format!("{notes} note{}", plural(notes)),
+                (warnings, 0) => format!("{warnings} warning{}", plural(warnings)),
+                (warnings, notes) => format!("{warnings} ⚠ · {notes} ℹ"),
+            },
+            if warnings > 0 {
+                theme().red
+            } else if notes > 0 {
+                theme().yellow
+            } else {
+                theme().green
+            },
+        ),
+    ];
+    let columns = Layout::horizontal([Constraint::Ratio(1, 5); 5]).split(cards);
+    for ((label, value, color), column) in metrics.into_iter().zip(columns.iter()) {
+        let card = Block::default()
+            .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(Style::default().fg(theme().rule))
+            .padding(Padding::horizontal(1));
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled(label, dim.add_modifier(Modifier::BOLD)),
+                Line::styled(
+                    value,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+            ])
+            .block(card),
+            *column,
+        );
     }
+
+    // Plan steps, then findings.
+    let heading = |title: &str| {
+        Line::from(vec![
+            Span::styled(format!("{title} "), dim.add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "─".repeat(usize::from(body.width).saturating_sub(title.len() + 1)),
+                Style::default().fg(theme().rule),
+            ),
+        ])
+    };
+    const BAR: usize = 10;
+    let width = usize::from(body.width);
+    // Continuation lines line up under the step name: bar, space, "100%", two spaces.
+    let gutter = " ".repeat(BAR + 7);
+    // Findings first: they are what to act on; the plan tree below explains them.
+    let mut lines = vec![Line::default(), heading("FINDINGS")];
+    if plan.findings.is_empty() {
+        lines.push(Line::styled(
+            "✓ No problems found in this plan.",
+            Style::default()
+                .fg(theme().green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    for finding in &plan.findings {
+        if let Some(sql) = finding.strip_prefix("   fix: ") {
+            let code = Style::default().bg(theme().selected_bg);
+            for (index, part) in wrap_words(sql, width.saturating_sub(7).max(20))
+                .into_iter()
+                .enumerate()
+            {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        if index == 0 { " ❯ " } else { "   " },
+                        code.fg(theme().green).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{part} "), code.fg(theme().green)),
+                ]));
+            }
+            lines.push(Line::default());
+            continue;
+        }
+        let (icon, color, text) = match finding.split_once(' ') {
+            Some(("⚠", text)) => ("⚠", theme().red, text),
+            Some(("ℹ", text)) => ("ℹ", theme().blue, text),
+            _ => (" ", theme().white, finding.as_str()),
+        };
+        for (index, part) in wrap_words(text, width.saturating_sub(2).max(20))
+            .into_iter()
+            .enumerate()
+        {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if index == 0 {
+                        format!("{icon} ")
+                    } else {
+                        "  ".into()
+                    },
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(part),
+            ]));
+        }
+    }
+    lines.push(Line::default());
+    lines.push(heading("PLAN"));
+    for step in &plan.steps {
+        let filled = ((step.share / 100.0 * BAR as f64).round() as usize).min(BAR);
+        let heat = if step.share >= 50.0 {
+            theme().red
+        } else if step.share >= 20.0 {
+            theme().yellow
+        } else {
+            theme().green
+        };
+        let kind_color = match step.kind.as_str() {
+            "Seq Scan" => theme().yellow,
+            kind if kind.contains("Index") || kind.starts_with("Bitmap") => theme().green,
+            kind if kind.contains("Join") || kind == "Nested Loop" || kind == "Hash" => {
+                theme().blue
+            }
+            "Sort" | "Incremental Sort" | "Aggregate" | "HashAggregate" | "GroupAggregate"
+            | "Group" | "Unique" | "WindowAgg" => theme().magenta,
+            _ => theme().cyan,
+        };
+        let indent = "   ".repeat(step.depth);
+        lines.push(Line::from(vec![
+            Span::styled("█".repeat(filled), Style::default().fg(heat)),
+            Span::styled("░".repeat(BAR - filled), Style::default().fg(theme().rule)),
+            Span::styled(
+                format!(" {:>3.0}%  ", step.share),
+                Style::default().fg(heat),
+            ),
+            Span::styled(
+                format!("{indent}{}", if step.depth == 0 { "● " } else { "└─ " }),
+                Style::default().fg(theme().rule),
+            ),
+            Span::styled(
+                step.kind.clone(),
+                Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(step.target.clone()),
+        ]));
+        // Everything under the step name wraps under its own indent, keeping the bars clear.
+        let under = format!(
+            "{gutter}{indent}{}",
+            if step.depth == 0 { "  " } else { "   " }
+        );
+        let room = width.saturating_sub(under.chars().count()).max(20);
+        let mut summary = format!(
+            "{} · ~{} rows · cost {}",
+            meaning(&step.kind),
+            step.rows,
+            cost(step.cost)
+        );
+        if let Some((rows, ms)) = step.actual {
+            summary.push_str(&format!(" · actual {rows} rows in {ms:.2} ms"));
+        }
+        for part in wrap_words(&summary, room) {
+            lines.push(Line::from(vec![
+                Span::raw(under.clone()),
+                Span::styled(part, dim.add_modifier(Modifier::ITALIC)),
+            ]));
+        }
+        for detail in &step.details {
+            for (index, part) in wrap_words(detail, room.saturating_sub(2).max(18))
+                .into_iter()
+                .enumerate()
+            {
+                let mut spans = vec![
+                    Span::raw(under.clone()),
+                    Span::styled("│ ", Style::default().fg(theme().rule)),
+                ];
+                match part.split_once(": ").filter(|_| index == 0) {
+                    Some((label, rest)) => {
+                        spans.push(Span::styled(
+                            format!("{label}: "),
+                            Style::default().fg(theme().magenta),
+                        ));
+                        spans.push(Span::raw(rest.to_owned()));
+                    }
+                    None => spans.push(Span::raw(part)),
+                }
+                lines.push(Line::from(spans));
+            }
+        }
+    }
+
+    if !plan.analyzed() {
+        lines.push(Line::default());
+        lines.extend(
+            wrap_words(ANALYZE_HINT, width.max(20))
+                .into_iter()
+                .map(|part| Line::styled(part, dim.add_modifier(Modifier::ITALIC))),
+        );
+    }
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
 }
 
+/// Greedy word wrap to `width` characters; words longer than a line are split.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let mut word = word.to_owned();
+        while word.chars().count() > width {
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            let head = word.chars().take(width).collect::<String>();
+            word = word.chars().skip(width).collect();
+            lines.push(head);
+        }
+        let needed = line.chars().count() + usize::from(!line.is_empty()) + word.chars().count();
+        if needed > width && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&word);
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+/// Shortens text to `width` characters, ending with an ellipsis when cut.
 fn draw_password_prompt(frame: &mut Frame, app: &App) {
     let Some(prompt) = &app.password_prompt else {
         return;
@@ -1630,25 +2376,25 @@ fn draw_password_prompt(frame: &mut Frame, app: &App) {
         width,
         height,
     );
-    frame.render_widget(Clear, area);
+    clear(frame, area);
     let block = Block::default()
         .title(" Password required ")
         .title_style(
             Style::default()
-                .fg(Color::Yellow)
+                .fg(theme().yellow)
                 .add_modifier(Modifier::BOLD),
         )
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(theme().cyan))
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let target = crate::database::connection::without_password(&prompt.connection);
     let mut lines = vec![
-        Line::styled(target, Style::default().fg(Color::DarkGray)),
+        Line::styled(target, Style::default().fg(theme().dark_gray)),
         Line::from(""),
         Line::from(vec![
-            Span::styled("Password  ", Style::default().fg(Color::Cyan)),
+            Span::styled("Password  ", Style::default().fg(theme().cyan)),
             Span::raw("•".repeat(prompt.input.chars().count())),
         ]),
         Line::from(""),
@@ -1656,13 +2402,13 @@ fn draw_password_prompt(frame: &mut Frame, app: &App) {
     if !prompt.message.is_empty() {
         lines.push(Line::styled(
             prompt.message.clone(),
-            Style::default().fg(Color::Red),
+            Style::default().fg(theme().red),
         ));
         lines.push(Line::from(""));
     }
     lines.push(Line::styled(
         "Enter connect  •  Esc cancel  •  never saved to disk",
-        Style::default().fg(Color::LightBlue),
+        Style::default().fg(theme().light_blue),
     ));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     frame.set_cursor_position((
@@ -1675,12 +2421,12 @@ fn draw_password_prompt(frame: &mut Frame, app: &App) {
 
 fn draw_help(frame: &mut Frame, app: &App) {
     let area = centered_rect(76, 86, frame.area());
-    frame.render_widget(Clear, area);
+    clear(frame, area);
     let heading = |text: &'static str| {
         Line::styled(
             text,
             Style::default()
-                .fg(Color::Cyan)
+                .fg(theme().cyan)
                 .add_modifier(Modifier::BOLD),
         )
     };
@@ -1691,17 +2437,24 @@ fn draw_help(frame: &mut Frame, app: &App) {
             Line::from("Standard editing: the SQL editor is always ready for typing."),
             Line::from(""),
             key_line(
-                "Ctrl-P · Space Space",
+                "Ctrl-P · Ctrl-Shift-P",
                 "Command palette: every action, searchable",
             ),
-            key_line("Ctrl-Enter", "Run the statement under the cursor"),
+            key_line("F5 · Ctrl-Enter", "Run the statement under the cursor"),
             key_line(
-                "Ctrl-Shift-Enter",
+                "F6 · Ctrl-Shift-Enter",
                 "Run the whole buffer in one transaction",
+            ),
+            key_line("F7", "Explain the plan in plain language, with fixes"),
+            key_line("\\health", "Database health check"),
+            Line::from(
+                "Prefer vim? Ctrl-P, type \"vim\", Enter (then Ctrl-Shift-P opens commands).",
             ),
             key_line("Ctrl-C", "Cancel the running query · twice to quit"),
             key_line("Ctrl-S", "Save the query"),
-            key_line("Ctrl-Z / Ctrl-Y", "Undo / redo"),
+            key_line("Ctrl-Z / Ctrl-Y", "Undo / redo (a word at a time)"),
+            key_line("Ctrl-/", "Comment or uncomment the line"),
+            key_line("Alt-Backspace", "Delete the word before the cursor"),
             key_line("Ctrl-N / Ctrl-W", "New / close query tab"),
             key_line(
                 "Ctrl-O / Ctrl-R / Ctrl-T",
@@ -1719,15 +2472,35 @@ fn draw_help(frame: &mut Frame, app: &App) {
                 "Command palette: every action, searchable",
             ),
             key_line("i / Esc", "INSERT mode / back to NORMAL"),
-            key_line("Ctrl-Enter · Space r", "Run the statement under the cursor"),
+            key_line("Space r · F5", "Run the statement under the cursor"),
+            key_line("Space R · F6", "Run the whole buffer in one transaction"),
             key_line(
-                "Ctrl-Shift-Enter · Space R",
-                "Run the whole buffer in one transaction",
+                "Space x · F7",
+                "Explain the plan in plain language, with fixes",
+            ),
+            key_line("Space X", "EXPLAIN ANALYZE a read-only statement"),
+            key_line("Space d h · \\health", "Database health check"),
+            key_line("Space t", "Theme (live preview, Enter keeps, Esc reverts)"),
+            key_line(
+                "Ctrl-Shift-P · Space f g · Space Space · :",
+                "Command palette and settings",
             ),
             key_line("Ctrl-C", "Cancel the running query · twice to quit"),
             key_line("Ctrl-S · Space f s", "Save / save as"),
             key_line("u / Ctrl-R", "Undo / redo"),
-            key_line("Space n · Space b d", "New / close query tab"),
+            key_line(
+                "gcc · Ctrl-/",
+                "Comment or uncomment the line (or selection)",
+            ),
+            key_line("Ctrl-W (insert)", "Delete the word before the cursor"),
+            key_line(
+                "d c y + w e b iw aw $ 0 G gg",
+                "Delete, change, or yank by motion",
+            ),
+            key_line("dd cc yy · D C Y", "Whole line · to the line end"),
+            key_line("p / P", "Paste after / before (lines go below / above)"),
+            key_line("Space F", "Format the statement under the cursor"),
+            key_line("Space n / Ctrl-W · Space b d", "New / close query tab"),
             key_line("gt / gT", "Next / previous query tab"),
             key_line(
                 "Space f f / f h / f t",
@@ -1756,14 +2529,21 @@ fn draw_help(frame: &mut Frame, app: &App) {
         ),
         key_line("s (Explorer)", "Table structure: columns, keys, indexes"),
         key_line("h j k l (Results)", "Move the selected cell"),
-        key_line("y / yy (Results)", "Copy cell / row"),
+        key_line(
+            "y / yy / yc / ya (Results)",
+            "Copy cell / row / column / all rows",
+        ),
+        key_line(
+            "Enter / r (Results)",
+            "View full cell / whole row as a record",
+        ),
         key_line("e / dd (Results)", "Generate UPDATE / DELETE for the row"),
         key_line("Space d v", "Interactive schema diagram in your browser"),
         key_line("? · F1", "Open or close this help"),
         Line::from(""),
         Line::styled(
             "Press ? or Esc to close",
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(theme().yellow),
         ),
     ]);
     frame.render_widget(
@@ -1772,11 +2552,11 @@ fn draw_help(frame: &mut Frame, app: &App) {
                 .title(" MANTRA HELP ")
                 .title_style(
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(theme().yellow)
                         .add_modifier(Modifier::BOLD),
                 )
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan))
+                .border_style(Style::default().fg(theme().cyan))
                 .padding(Padding::uniform(1)),
         ),
         area,
@@ -1794,10 +2574,10 @@ fn panel_block(title: &str, active: bool) -> Block<'static> {
         .borders(Borders::ALL)
         .border_style(if active {
             Style::default()
-                .fg(Color::Yellow)
+                .fg(theme().yellow)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::DarkGray)
+            Style::default().fg(theme().dark_gray)
         })
 }
 
@@ -1806,7 +2586,7 @@ fn key_line<'a>(key: &'a str, description: &'a str) -> Line<'a> {
         Span::styled(
             format!("{key:<12}"),
             Style::default()
-                .fg(Color::Yellow)
+                .fg(theme().yellow)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(description),
@@ -1837,6 +2617,35 @@ fn centered_fixed(width: u16, height: u16, area: Rect) -> Rect {
         width,
         height,
     )
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::{matching_bracket, wrap_words};
+
+    #[test]
+    fn brackets_match_forwards_and_backwards() {
+        let sql = "count(f(x), (y))";
+        assert_eq!(matching_bracket(sql, 5), Some((5, 15)));
+        assert_eq!(
+            matching_bracket(sql, 16),
+            Some((5, 15)),
+            "just after a closer"
+        );
+        assert_eq!(matching_bracket(sql, 8), Some((7, 9)));
+        assert_eq!(matching_bracket("abc", 1), None);
+        assert_eq!(matching_bracket("(open", 0), None);
+    }
+
+    #[test]
+    fn words_wrap_within_width_and_long_words_split() {
+        assert_eq!(
+            wrap_words("reads every row of the table", 10),
+            ["reads", "every row", "of the", "table"]
+        );
+        assert_eq!(wrap_words("abcdefghijkl x", 5), ["abcde", "fghij", "kl x"]);
+        assert_eq!(wrap_words("", 5), [""]);
+    }
 }
 
 #[cfg(test)]

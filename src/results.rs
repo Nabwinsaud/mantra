@@ -2,8 +2,19 @@
 
 use std::cmp::Ordering;
 
-/// Result cells arrive as display strings; PostgreSQL NULL is rendered as this marker.
-pub const NULL: &str = "NULL";
+/// Result cells arrive as display strings; PostgreSQL NULL is this marker. PostgreSQL text
+/// values can never contain a NUL byte, so it cannot collide with a real value such as 'NULL'.
+pub const NULL: &str = "\0";
+
+/// How a cell reads in plain-text copies: SQL NULL becomes the word NULL.
+pub fn display(cell: &str) -> &str {
+    if cell == NULL { "NULL" } else { cell }
+}
+
+/// How a cell reads on screen: SQL NULL is `<null>`, so it never looks like the text 'NULL'.
+pub fn on_screen(cell: &str) -> &str {
+    if cell == NULL { "<null>" } else { cell }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortDirection {
@@ -55,7 +66,10 @@ pub fn view(
     let mut visible = rows
         .iter()
         .filter(|row| {
-            needle.is_empty() || row.iter().any(|cell| cell.to_lowercase().contains(&needle))
+            needle.is_empty()
+                || row
+                    .iter()
+                    .any(|cell| on_screen(cell).to_lowercase().contains(&needle))
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -175,7 +189,7 @@ fn markdown(columns: &[String], rows: &[Vec<String>]) -> String {
         out.push_str(&format!(
             "| {} |\n",
             row.iter()
-                .map(|value| cell(value))
+                .map(|value| cell(display(value)))
                 .collect::<Vec<_>>()
                 .join(" | ")
         ));
@@ -185,6 +199,7 @@ fn markdown(columns: &[String], rows: &[Vec<String>]) -> String {
 
 /// A cell value prepared for reading: JSON is pretty-printed.
 pub fn readable(value: &str) -> String {
+    let value = on_screen(value);
     match serde_json::from_str::<serde_json::Value>(value) {
         Ok(parsed @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
             serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| value.to_owned())
@@ -261,6 +276,19 @@ mod tests {
         assert_eq!(json[0]["note"], serde_json::Value::Null);
         assert_eq!(json[1]["note"]["a"], 1);
         assert_eq!(json[1]["id"], "2");
+    }
+
+    #[test]
+    fn the_text_null_is_not_a_sql_null() {
+        let columns = vec!["note".to_owned()];
+        let data = rows(&[&["NULL"], &[NULL]]);
+        assert_eq!(export(&columns, &data, ExportFormat::Csv), "note\nNULL\n\n");
+        let json: serde_json::Value =
+            serde_json::from_str(&export(&columns, &data, ExportFormat::Json)).unwrap();
+        assert_eq!(json[0]["note"], "NULL");
+        assert_eq!(json[1]["note"], serde_json::Value::Null);
+        assert_eq!(display(NULL), "NULL");
+        assert_eq!(view(&data, "null", None).len(), 2);
     }
 
     #[test]

@@ -2,11 +2,13 @@ mod action;
 mod app;
 mod database;
 mod event;
+mod plan;
 mod results;
 mod schema_viewer;
 mod sql;
 mod storage;
 mod terminal;
+mod theme;
 mod ui;
 
 use std::{env, io};
@@ -33,10 +35,12 @@ async fn main() -> Result<()> {
         .find(|argument| !argument.starts_with("--"))
         .cloned()
         .or_else(database::connection::connection_string_from_env);
+    // Without the kitty keyboard protocol (macOS Terminal.app, default iTerm2, many tmux
+    // setups) Ctrl-Enter arrives as a plain Enter, so point people at the F-keys instead.
+    let modern_keyboard = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
     let mut terminal = terminal::TerminalGuard::new(io::stdout())?;
     let (database, mut database_events) = database::DatabaseService::spawn();
-    let project_root = env::current_dir()?;
-    let storage = storage::Storage::open(&project_root)?;
+    let storage = storage::Storage::open()?;
     let mut app = App::with_storage(database, storage);
     app.read_only = read_only;
     let mut rendered_mode = None;
@@ -46,6 +50,10 @@ async fn main() -> Result<()> {
         app.connect(url).await;
     }
     app.start(connecting);
+    if !modern_keyboard {
+        app.status_message =
+            Some("This terminal cannot send Ctrl-Enter: run with F5, whole buffer with F6".into());
+    }
 
     let mut input = EventStream::new();
     while !app.should_quit {
