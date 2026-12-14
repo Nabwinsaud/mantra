@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-14
+
+Mantra now explains slow queries and an unhealthy database in plain language, edits SQL like a
+real editor (vim operators, formatting, smart completion), and comes in ten color themes.
 
 ### Added
 
@@ -78,6 +81,15 @@
   and exports wrote it as empty or `null`.
 - A large `SELECT` loaded every row into memory and re-measured all rows on every frame; results
   now keep the first 10,000 rows and report the total.
+
+### Usage and compatibility
+
+- In vim mode plain `Ctrl-P` is vim's "up" again; open the command palette with `Ctrl-Shift-P`,
+  `Space f g`, `Space Space`, or `:`. Standard editing keeps `Ctrl-P`.
+- In the vim editor, `p` and `P` now paste; `p` still previews the inspected table elsewhere.
+- Every `UPDATE` asks for confirmation, not only one without `WHERE`.
+- The chosen theme is saved in Mantra's settings; the default, Mantra, keeps your terminal's
+  own colors.
 
 ## 0.3.0 — 2026-11-28
 
