@@ -60,7 +60,7 @@ pub fn upgrade_command() -> String {
 fn upgrade_command_for(path: &Path) -> String {
     let path = path.to_string_lossy();
     if path.contains("/Cellar/") || path.contains("/homebrew/") || path.contains("linuxbrew") {
-        "brew upgrade mantra".into()
+        "brew update && brew upgrade mantra".into()
     } else if path.starts_with("/usr/bin/") {
         "sudo apt update && sudo apt install --only-upgrade mantra".into()
     } else if path.contains("/.cargo/bin/") {
@@ -90,11 +90,11 @@ mod tests {
         let command = |path: &str| upgrade_command_for(Path::new(path));
         assert_eq!(
             command("/opt/homebrew/Cellar/mantra/0.3.0/bin/mantra"),
-            "brew upgrade mantra"
+            "brew update && brew upgrade mantra"
         );
         assert_eq!(
             command("/home/linuxbrew/.linuxbrew/Cellar/mantra/0.4.0/bin/mantra"),
-            "brew upgrade mantra"
+            "brew update && brew upgrade mantra"
         );
         assert!(command("/usr/bin/mantra").contains("apt"));
         assert!(command("/Users/me/.cargo/bin/mantra").starts_with("cargo install"));

@@ -36,7 +36,8 @@ tokio-postgres-rustls = "0.14.0"
 rustls-native-certs = "0.8.5"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = true
 
 [package.metadata.deb]

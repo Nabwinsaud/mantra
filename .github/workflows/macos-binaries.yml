@@ -1,0 +1,81 @@
+name: macOS binaries
+
+# Homebrew installs these, so users never need Rust or LLVM.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build
+        required: true
+  # Builds and checks without uploading.
+  pull_request:
+    paths:
+      - Cargo.toml
+      - .github/workflows/macos-binaries.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-binaries-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name || github.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Check and package
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [ -n "$RELEASE_TAG" ]; then test "$RELEASE_TAG" = "v$version"; fi
+          binary="target/${{ matrix.target }}/release/mantra"
+          test "$("$binary" --version)" = "mantra $version"
+          codesign --verify "$binary" || codesign --force --sign - "$binary"
+          # Only system libraries: anything from Homebrew would be missing on a user's Mac.
+          otool -L "$binary"
+          if otool -L "$binary" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/)'; then exit 1; fi
+          mkdir -p dist/package
+          cp "$binary" README.md LICENSE dist/package/
+          archive="mantra-$version-${{ matrix.target }}.tar.gz"
+          tar -czf "dist/$archive" -C dist/package mantra README.md LICENSE
+          cd dist
+          shasum -a 256 "$archive" | tee "$archive.sha256"
+          ls -l "$archive" package/mantra
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mantra-${{ matrix.target }}
+          path: dist/mantra-*
+          if-no-files-found: error
+
+      - name: Attach to GitHub release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$RELEASE_TAG" dist/mantra-* --clobber
