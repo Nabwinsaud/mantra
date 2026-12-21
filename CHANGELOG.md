@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 — 2026-12-21
+
+Mantra now copes with databases behind a bastion or SSM tunnel: it reconnects by itself when the
+connection drops, notices a tunnel that died quietly, and reopens a known connection instantly.
 
 ### Added
 
@@ -16,6 +19,12 @@
 - A heartbeat checks an idle connection every 30 seconds, so a tunnel that dies quietly is
   noticed within about 40 seconds instead of on your next query. TCP keepalives and a 20-second
   limit on each connection attempt keep a dead tunnel from hanging Mantra.
+
+### Usage and compatibility
+
+- Mantra checks an idle connection with `SELECT 1` every 30 seconds.
+- The last schema of each connection is cached in Mantra's settings (connection strings are
+  stored without passwords).
 
 ## 0.4.0 — 2026-12-14
 
