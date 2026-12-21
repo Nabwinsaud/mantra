@@ -174,6 +174,8 @@ store passwords; Mantra asks for a password when the server needs one (or reads 
   the matched characters, and `Ctrl-U` clears the search.
 - **Copying over SSH or in tmux** uses the terminal's OSC 52 clipboard when local tools can't reach
   your machine.
+- **Reconnects by itself** after a dropped connection or a quietly dead SSH/SSM tunnel, with
+  a countdown in the header; `Space c` retries at once. Interrupted queries are never re-run.
 - **Safety**: `DROP`, `TRUNCATE`, `ALTER … DROP` and `DELETE` ask for confirmation first in red;
   every `UPDATE` asks in yellow. Start with `--read-only` (or toggle it from the palette) to have PostgreSQL
   reject every write in the session; the header shows `READ-ONLY`, and `REMOTE` for non-local

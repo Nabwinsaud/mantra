@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     io::Write,
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -42,6 +42,43 @@ pub enum ConnectionState {
     Disconnected,
     Connecting,
     Connected,
+}
+
+/// Automatic reconnection after a dropped connection (idle tunnel, network blip, restart).
+#[derive(Debug, Clone, Copy)]
+pub struct Reconnect {
+    pub attempt: u32,
+    /// When the next attempt starts.
+    pub at: Instant,
+    pub since: Instant,
+    /// A query was running when the connection dropped; it did not finish.
+    pub interrupted: bool,
+}
+
+/// Wait before attempt `n`: quick at first, then every 30 seconds.
+/// What Mantra knew about a database last time, shown at once on the next launch while the
+/// real connection (often through a slow tunnel) comes up.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SchemaCache {
+    database_name: String,
+    completion_items: Vec<String>,
+    relation_items: Vec<String>,
+    catalog: DatabaseCatalog,
+}
+
+fn schema_cache_key(url: &str) -> String {
+    format!(
+        "schema-cache:{}",
+        crate::database::connection::without_password(url)
+    )
+}
+
+/// An idle connection is checked this often, so a dead tunnel is found before you need it.
+const HEARTBEAT: Duration = Duration::from_secs(30);
+
+fn reconnect_delay(attempt: u32) -> Duration {
+    const DELAYS: [u64; 6] = [1, 2, 5, 10, 20, 30];
+    Duration::from_secs(DELAYS[(attempt as usize).saturating_sub(1).min(DELAYS.len() - 1)])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +390,12 @@ impl QueryTab {
 pub struct App {
     pub mode: Mode,
     pub connection: ConnectionState,
+    pub reconnect: Option<Reconnect>,
+    /// When the last query failed: a server that kills a busy session reports the query's
+    /// error just before the connection ends.
+    query_failed_at: Option<Instant>,
+    /// When the database last answered anything.
+    last_heard: Instant,
     pub database_name: Option<String>,
     pub query: String,
     pub cursor: usize,
@@ -451,6 +494,9 @@ impl App {
         let mut app = Self {
             mode: Mode::Normal,
             connection: ConnectionState::Disconnected,
+            reconnect: None,
+            query_failed_at: None,
+            last_heard: Instant::now(),
             database_name: None,
             query: query.clone(),
             cursor: 9,
@@ -607,6 +653,11 @@ impl App {
     }
 
     async fn connect_with_password(&mut self, url: String, password: Option<String>) {
+        // A connection the user picks replaces any automatic reconnection.
+        self.reconnect = None;
+        if self.last_connection_url.as_deref() != Some(url.as_str()) {
+            self.load_schema_cache(&url);
+        }
         self.connection = ConnectionState::Connecting;
         self.error = None;
         self.server = None;
@@ -621,6 +672,104 @@ impl App {
         {
             self.connection = ConnectionState::Disconnected;
             self.error = Some("database worker is unavailable".into());
+        }
+    }
+
+    /// Shows the explorer, completion and query tabs from the last session with this
+    /// connection, or clears the previous database's while the new one connects.
+    fn load_schema_cache(&mut self, url: &str) {
+        let cached = self
+            .storage
+            .setting(&schema_cache_key(url))
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str::<SchemaCache>(&json).ok());
+        let Some(cached) = cached else {
+            self.catalog = DatabaseCatalog::default();
+            self.completion_items.clear();
+            self.relation_items.clear();
+            return;
+        };
+        self.completion_items = cached.completion_items;
+        self.relation_items = cached.relation_items;
+        self.catalog = cached.catalog;
+        if let Some(schema) = self.catalog.schemas.first() {
+            self.explorer_open.insert(format!("schema:{}", schema.name));
+        }
+        self.database_name = Some(cached.database_name.clone());
+        self.restore_query_tab_session(&cached.database_name);
+    }
+
+    fn save_schema_cache(&self) {
+        let (Some(url), Some(database_name)) = (&self.last_connection_url, &self.database_name)
+        else {
+            return;
+        };
+        let cache = SchemaCache {
+            database_name: database_name.clone(),
+            completion_items: self.completion_items.clone(),
+            relation_items: self.relation_items.clone(),
+            catalog: self.catalog.clone(),
+        };
+        if let Ok(json) = serde_json::to_string(&cache) {
+            let _ = self.storage.set_setting(&schema_cache_key(url), &json);
+        }
+    }
+
+    /// Reconnects to the last database, keeping any automatic-reconnection state.
+    async fn retry_connection(&mut self) {
+        let Some(url) = self.last_connection_url.clone() else {
+            return;
+        };
+        let reconnect = self.reconnect.take();
+        let password = self.last_password.clone();
+        self.connect_with_password(url, password).await;
+        self.reconnect = reconnect;
+    }
+
+    /// Plans the next automatic reconnection attempt.
+    fn schedule_reconnect(&mut self, interrupted: bool) {
+        if self.last_connection_url.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let previous = self.reconnect;
+        let attempt = previous.map_or(1, |reconnect| reconnect.attempt + 1);
+        self.reconnect = Some(Reconnect {
+            attempt,
+            at: now + reconnect_delay(attempt),
+            since: previous.map_or(now, |reconnect| reconnect.since),
+            interrupted: interrupted || previous.is_some_and(|reconnect| reconnect.interrupted),
+        });
+    }
+
+    /// How long the main loop may sleep before `tick` has work: every second while
+    /// reconnecting (the countdown), at the next heartbeat while connected.
+    pub fn next_wake(&self) -> Option<Duration> {
+        if self.reconnect.is_some() {
+            return Some(Duration::from_secs(1));
+        }
+        (self.connection == ConnectionState::Connected).then(|| {
+            HEARTBEAT
+                .saturating_sub(self.last_heard.elapsed())
+                .max(Duration::from_secs(1))
+        })
+    }
+
+    /// Starts a reconnection attempt that is due, or checks an idle connection is alive.
+    pub async fn tick(&mut self) {
+        if let Some(reconnect) = self.reconnect
+            && self.connection == ConnectionState::Disconnected
+            && Instant::now() >= reconnect.at
+        {
+            self.retry_connection().await;
+        } else if self.connection == ConnectionState::Connected
+            && !self.query_running
+            && self.last_heard.elapsed() >= HEARTBEAT
+        {
+            // Counts as heard until the answer (or its timeout) arrives, so pings never pile up.
+            self.last_heard = Instant::now();
+            let _ = self.database.ping().await;
         }
     }
 
@@ -654,9 +803,8 @@ impl App {
                 }
             }
             Action::Reconnect => match self.last_connection_url.clone() {
-                Some(url) if self.connection == ConnectionState::Disconnected => {
-                    let password = self.last_password.clone();
-                    self.connect_with_password(url, password).await;
+                Some(_) if self.connection == ConnectionState::Disconnected => {
+                    self.retry_connection().await;
                     self.status_message = Some("Reconnecting…".into());
                 }
                 _ => self.open_finder(FinderKind::Connections),
@@ -1318,7 +1466,9 @@ impl App {
     }
 
     pub fn handle_database_event(&mut self, event: DatabaseEvent) {
+        self.last_heard = Instant::now();
         match event {
+            DatabaseEvent::Alive => {}
             DatabaseEvent::Connected {
                 database_name,
                 completion_items,
@@ -1328,6 +1478,14 @@ impl App {
                 cancel,
             } => {
                 self.connection = ConnectionState::Connected;
+                if let Some(reconnect) = self.reconnect.take() {
+                    let seconds = reconnect.since.elapsed().as_secs().max(1);
+                    self.status_message = Some(if reconnect.interrupted {
+                        format!("Reconnected after {seconds}s · run the interrupted query again")
+                    } else {
+                        format!("Reconnected after {seconds}s")
+                    });
+                }
                 if let Some(url) = &self.last_connection_url {
                     let _ = self.storage.remember_connection(
                         &format!("{database_name} · {}", server.endpoint),
@@ -1345,12 +1503,20 @@ impl App {
                 }
                 self.error = None;
                 self.restore_query_tab_session(&database_name);
+                self.save_schema_cache();
             }
             DatabaseEvent::ConnectionFailed {
                 message,
                 needs_password,
             } => {
                 self.connection = ConnectionState::Disconnected;
+                if self.reconnect.is_some() && !needs_password {
+                    // Still unreachable: keep the session as it was and try again later.
+                    self.schedule_reconnect(false);
+                    self.error = Some(format!("Reconnecting: {message}"));
+                    return;
+                }
+                self.reconnect = None;
                 self.database_name = None;
                 self.server = None;
                 if needs_password && let Some(connection) = self.last_connection_url.clone() {
@@ -1372,6 +1538,10 @@ impl App {
                 self.status_message = Some(read_only_message(read_only).into());
             }
             DatabaseEvent::ConnectionLost(reason) => {
+                let interrupted = self.query_running
+                    || self
+                        .query_failed_at
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
                 self.connection = ConnectionState::Disconnected;
                 self.cancel_handle = None;
                 self.query_running = false;
@@ -1379,8 +1549,9 @@ impl App {
                 self.inspector_loading = false;
                 self.schema_diagram_loading = false;
                 self.error = Some(format!(
-                    "Connection lost: {reason}. Press Space c to reconnect."
+                    "Connection lost: {reason}. Reconnecting automatically · Space c to retry now."
                 ));
+                self.schedule_reconnect(interrupted);
             }
             DatabaseEvent::QueryFinished(result) => {
                 self.query_running = false;
@@ -1468,6 +1639,7 @@ impl App {
                 self.show_result(result);
             }
             DatabaseEvent::QueryFailed(message) => {
+                self.query_failed_at = Some(Instant::now());
                 self.query_running = false;
                 self.explaining = false;
                 if self.status_message.as_deref() == Some("Cancelling the running query…") {
@@ -3889,6 +4061,106 @@ mod tests {
         app.cursor = 4;
         app.update(operate(Operator::Delete, Motion::ToStart)).await;
         assert_eq!(app.query, "");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_reconnects_with_backoff_until_it_succeeds() {
+        let mut app = app();
+        app.last_connection_url = Some("postgres://localhost/app".into());
+        app.connection = ConnectionState::Connected;
+        app.query_running = true;
+
+        app.handle_database_event(DatabaseEvent::ConnectionLost("tunnel closed".into()));
+        let first = app.reconnect.expect("reconnect scheduled");
+        assert_eq!((first.attempt, first.interrupted), (1, true));
+        assert!(!app.query_running);
+
+        app.handle_database_event(DatabaseEvent::ConnectionFailed {
+            message: "connection refused".into(),
+            needs_password: false,
+        });
+        let second = app.reconnect.expect("still reconnecting");
+        assert_eq!(second.attempt, 2);
+        assert!(second.at > first.at);
+        assert!(app.password_prompt.is_none());
+
+        app.handle_database_event(DatabaseEvent::Connected {
+            database_name: "app".into(),
+            completion_items: Vec::new(),
+            relation_items: Vec::new(),
+            catalog: DatabaseCatalog::default(),
+            server: ServerInfo {
+                endpoint: "localhost:5432/app".into(),
+                version: "17.0".into(),
+                encrypted: false,
+                local: true,
+            },
+            cancel: None,
+        });
+        assert!(app.reconnect.is_none());
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("interrupted query")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_known_connection_opens_with_its_cached_schema() {
+        let mut app = app();
+        let url = "postgres://me:secret@127.0.0.1:1/app";
+        app.connect(url.into()).await;
+        let catalog = DatabaseCatalog {
+            schemas: vec![crate::database::SchemaCatalog {
+                name: "public".into(),
+                tables: vec!["agents".into()],
+                ..crate::database::SchemaCatalog::default()
+            }],
+            ..DatabaseCatalog::default()
+        };
+        app.handle_database_event(DatabaseEvent::Connected {
+            database_name: "app".into(),
+            completion_items: vec!["agents".into()],
+            relation_items: vec!["agents".into()],
+            catalog,
+            server: ServerInfo {
+                endpoint: "127.0.0.1:1/app".into(),
+                version: "17.0".into(),
+                encrypted: false,
+                local: true,
+            },
+            cancel: None,
+        });
+
+        app.connect("postgres://other@127.0.0.1:1/else".into())
+            .await;
+        assert!(
+            app.catalog.schemas.is_empty(),
+            "another database starts empty"
+        );
+
+        // The same connection string, even without its password, opens with the cache.
+        app.connect("postgres://me@127.0.0.1:1/app".into()).await;
+        assert_eq!(app.connection, ConnectionState::Connecting);
+        assert_eq!(app.catalog.schemas[0].tables, ["agents"]);
+        assert_eq!(app.completion_items, ["agents"]);
+        assert_eq!(app.database_name.as_deref(), Some("app"));
+    }
+
+    #[tokio::test]
+    async fn reconnecting_stops_when_the_password_is_rejected() {
+        let mut app = app();
+        app.last_connection_url = Some("postgres://localhost/app".into());
+        app.handle_database_event(DatabaseEvent::ConnectionLost("closed".into()));
+        app.handle_database_event(DatabaseEvent::ConnectionFailed {
+            message: "password authentication failed".into(),
+            needs_password: true,
+        });
+        assert!(app.reconnect.is_none());
+        assert!(app.password_prompt.is_some());
+        assert_eq!(reconnect_delay(1), Duration::from_secs(1));
+        assert_eq!(reconnect_delay(50), Duration::from_secs(30));
     }
 
     #[tokio::test]

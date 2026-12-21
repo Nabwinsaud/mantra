@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Automatic reconnection. When the connection drops (an idle SSH/SSM tunnel, a network blip, a
+  server restart), Mantra reconnects by itself, retrying after 1, 2, 5, 10, 20 and then every
+  30 seconds; the header shows the countdown and `Space c` retries at once. A query that was
+  running is never re-run; Mantra says to run it again. Reconnecting stops if the password is
+  rejected or you pick another connection.
+- Reopening a database you have used before is instant: the explorer, autocomplete and your
+  query tabs come from the last session while the connection comes up in the background
+  (useful through a bastion or SSM tunnel), then refresh. Connecting also loads the schema in
+  one round trip instead of several, about 20% faster over a slow link.
+- A heartbeat checks an idle connection every 30 seconds, so a tunnel that dies quietly is
+  noticed within about 40 seconds instead of on your next query. TCP keepalives and a 20-second
+  limit on each connection attempt keep a dead tunnel from hanging Mantra.
+
 ## 0.4.0 — 2026-12-14
 
 Mantra now explains slow queries and an unhealthy database in plain language, edits SQL like a

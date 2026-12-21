@@ -50,14 +50,14 @@ pub struct ResultKeyColumn {
     pub result_index: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct DatabaseCatalog {
     pub schemas: Vec<SchemaCatalog>,
     /// `schema.table.column` for each index's leading column.
     pub indexed: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SchemaCatalog {
     pub name: String,
     pub tables: Vec<String>,
@@ -176,6 +176,8 @@ pub enum DatabaseEvent {
     TableInspectionFailed(String),
     SchemaDiagramLoaded(SchemaDiagram),
     SchemaDiagramFailed(String),
+    /// The server answered a heartbeat.
+    Alive,
 }
 
 enum DatabaseCommand {
@@ -192,7 +194,13 @@ enum DatabaseCommand {
         table: String,
     },
     LoadSchemaDiagram,
+    Ping,
 }
+
+/// How long a heartbeat may go unanswered before the connection counts as lost.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a whole connection attempt (socket, TLS, login) may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
 pub struct DatabaseService {
@@ -228,16 +236,32 @@ impl DatabaseService {
                         generation += 1;
                         live_generation.store(generation, Ordering::SeqCst);
                         client = None;
-                        match open_connection(
-                            &url,
-                            password.as_deref(),
-                            generation,
-                            &live_generation,
-                            &events_tx,
+                        // A tunnel accepts the socket at once even when nothing answers behind
+                        // it, so the whole handshake gets a deadline.
+                        match tokio::time::timeout(
+                            CONNECT_TIMEOUT,
+                            open_connection(
+                                &url,
+                                password.as_deref(),
+                                generation,
+                                &live_generation,
+                                &events_tx,
+                            ),
                         )
                         .await
                         {
-                            Ok((new_client, server, cancel_handle)) => {
+                            Err(_) => {
+                                let _ = events_tx
+                                    .send(DatabaseEvent::ConnectionFailed {
+                                        message: format!(
+                                            "no answer from the server within {}s",
+                                            CONNECT_TIMEOUT.as_secs()
+                                        ),
+                                        needs_password: false,
+                                    })
+                                    .await;
+                            }
+                            Ok(Ok((new_client, server, cancel_handle))) => {
                                 if read_only
                                     && let Err(error) = set_read_only(&new_client, true).await
                                 {
@@ -252,15 +276,16 @@ impl DatabaseService {
                                         .await;
                                     continue;
                                 }
-                                let database_name = new_client
-                                    .query_one("SELECT current_database()", &[])
-                                    .await
+                                // Pipelined on one connection, so a slow link pays one round trip.
+                                let (database_name, (completion_items, relation_items), catalog) = tokio::join!(
+                                    new_client.query_one("SELECT current_database()", &[]),
+                                    load_completion_items(&new_client),
+                                    load_catalog(&new_client),
+                                );
+                                let database_name = database_name
                                     .ok()
                                     .and_then(|row| row.try_get::<_, String>(0).ok())
                                     .unwrap_or_else(|| "postgres".into());
-                                let (completion_items, relation_items) =
-                                    load_completion_items(&new_client).await;
-                                let catalog = load_catalog(&new_client).await;
                                 client = Some(new_client);
                                 let _ = events_tx
                                     .send(DatabaseEvent::Connected {
@@ -273,7 +298,7 @@ impl DatabaseService {
                                     })
                                     .await;
                             }
-                            Err(error) => {
+                            Ok(Err(error)) => {
                                 let _ = events_tx
                                     .send(DatabaseEvent::ConnectionFailed {
                                         message: error.display(),
@@ -404,6 +429,38 @@ impl DatabaseService {
                             }
                         }
                     }
+                    // A tunnel that dies quietly keeps the local socket open, so only a real
+                    // round trip shows the server is gone.
+                    DatabaseCommand::Ping => {
+                        let Some(active_client) = client.as_ref() else {
+                            continue;
+                        };
+                        let lost = match tokio::time::timeout(
+                            PING_TIMEOUT,
+                            active_client.simple_query("SELECT 1"),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => None,
+                            Ok(Err(error)) if error.is_closed() => Some(chain(&error)),
+                            Ok(Err(_)) => None,
+                            Err(_) => Some(format!(
+                                "no answer from the server for {}s",
+                                PING_TIMEOUT.as_secs()
+                            )),
+                        };
+                        let event = match lost {
+                            Some(reason) => {
+                                // Retire this connection so its watcher stays quiet.
+                                generation += 1;
+                                live_generation.store(generation, Ordering::SeqCst);
+                                client = None;
+                                DatabaseEvent::ConnectionLost(reason)
+                            }
+                            None => DatabaseEvent::Alive,
+                        };
+                        let _ = events_tx.send(event).await;
+                    }
                     DatabaseCommand::LoadSchemaDiagram => {
                         let Some(active_client) = client.as_ref() else {
                             let _ = events_tx
@@ -484,6 +541,13 @@ impl DatabaseService {
             .map_err(|_| mpsc::error::SendError(()))
     }
 
+    pub async fn ping(&self) -> Result<(), mpsc::error::SendError<()>> {
+        self.commands
+            .send(DatabaseCommand::Ping)
+            .await
+            .map_err(|_| mpsc::error::SendError(()))
+    }
+
     pub async fn load_schema_diagram(&self) -> Result<(), mpsc::error::SendError<()>> {
         self.commands
             .send(DatabaseCommand::LoadSchemaDiagram)
@@ -544,6 +608,21 @@ async fn open_connection(
     let mut target = ConnectTarget::parse(url)?;
     if let Some(password) = password {
         target.config.password(password);
+    }
+    // Notice a silently dead tunnel or network in about a minute, not the OS default of two
+    // hours; values set in the connection string win.
+    if target.config.get_keepalives_idle() == Duration::from_secs(2 * 60 * 60) {
+        target.config.keepalives_idle(Duration::from_secs(30));
+    }
+    if target.config.get_keepalives_interval().is_none() {
+        target.config.keepalives_interval(Duration::from_secs(10));
+    }
+    if target.config.get_keepalives_retries().is_none() {
+        target.config.keepalives_retries(3);
+    }
+    // A tunnel can accept the TCP connection while nothing answers behind it.
+    if target.config.get_connect_timeout().is_none() {
+        target.config.connect_timeout(Duration::from_secs(15));
     }
     let tls = target.tls_config()?.map(Arc::new);
     let client = match &tls {
@@ -1033,7 +1112,7 @@ fn safe_error(error: &tokio_postgres::Error) -> String {
         || {
             let detail = chain(error);
             if error.is_closed() {
-                format!("Connection lost ({detail}). Press Space c to reconnect.")
+                format!("Connection lost ({detail}). Mantra reconnects automatically.")
             } else {
                 detail
             }
@@ -1093,7 +1172,29 @@ async fn load_catalog(client: &Client) -> DatabaseCatalog {
         WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
         ORDER BY table_schema, table_name
     ";
-    if let Ok(rows) = client.query(objects_sql, &[]).await {
+    let functions_sql = "
+        SELECT n.nspname, p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND n.nspname NOT LIKE 'pg_toast%'
+        ORDER BY n.nspname, p.proname
+    ";
+    let indexed_sql = "
+        SELECT DISTINCT n.nspname || '.' || c.relname || '.' || a.attname
+        FROM pg_index i
+        JOIN pg_class c ON c.oid = i.indrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+    ";
+    // One round trip instead of three: slow links (a bastion tunnel) feel this most.
+    let (objects, functions, indexed) = tokio::join!(
+        client.query(objects_sql, &[]),
+        client.query(functions_sql, &[]),
+        client.query(indexed_sql, &[]),
+    );
+    if let Ok(rows) = objects {
         for row in rows {
             let schema_name: String = row.get(0);
             let object_name: String = row.get(1);
@@ -1111,15 +1212,7 @@ async fn load_catalog(client: &Client) -> DatabaseCatalog {
             }
         }
     }
-    let functions_sql = "
-        SELECT n.nspname, p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
-        FROM pg_proc p
-        JOIN pg_namespace n ON n.oid = p.pronamespace
-        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-          AND n.nspname NOT LIKE 'pg_toast%'
-        ORDER BY n.nspname, p.proname
-    ";
-    if let Ok(rows) = client.query(functions_sql, &[]).await {
+    if let Ok(rows) = functions {
         for row in rows {
             let schema_name: String = row.get(0);
             let function_name: String = row.get(1);
@@ -1133,15 +1226,7 @@ async fn load_catalog(client: &Client) -> DatabaseCatalog {
                 .push(function_name);
         }
     }
-    let indexed_sql = "
-        SELECT DISTINCT n.nspname || '.' || c.relname || '.' || a.attname
-        FROM pg_index i
-        JOIN pg_class c ON c.oid = i.indrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
-        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-    ";
-    let indexed = match client.query(indexed_sql, &[]).await {
+    let indexed = match indexed {
         Ok(rows) => rows.iter().map(|row| row.get(0)).collect(),
         Err(_) => Vec::new(),
     };

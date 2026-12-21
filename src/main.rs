@@ -97,6 +97,11 @@ async fn main() -> Result<()> {
                 }
             }
             Some(event) = database_events.recv() => app.handle_database_event(event),
+            // Heartbeats while connected; the countdown and attempts while reconnecting.
+            _ = tokio::time::sleep(app.next_wake().unwrap_or(std::time::Duration::from_secs(3600))),
+                if app.next_wake().is_some() => {
+                app.tick().await;
+            }
         }
     }
 

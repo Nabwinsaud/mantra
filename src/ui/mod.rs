@@ -178,6 +178,31 @@ fn connection_header(app: &App) -> Line<'static> {
         Style::default().add_modifier(Modifier::BOLD),
     )];
     let dim = Style::default().fg(theme().dark_gray);
+    if let Some(reconnect) = app.reconnect {
+        let detail = if app.connection == ConnectionState::Connecting {
+            format!(" ◌ reconnecting… attempt {}", reconnect.attempt)
+        } else {
+            let wait = reconnect
+                .at
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs()
+                + 1;
+            format!(
+                " ◌ connection lost · retrying in {wait}s (attempt {}) · Space c now",
+                reconnect.attempt
+            )
+        };
+        spans.push(Span::styled(
+            detail,
+            Style::default()
+                .fg(theme().yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if let Some(name) = &app.database_name {
+            spans.push(Span::styled(format!("  {name}"), dim));
+        }
+        return Line::from(spans);
+    }
     match (app.connection, &app.server) {
         (ConnectionState::Connecting, _) => {
             spans.push(Span::styled(
@@ -256,8 +281,10 @@ fn draw_explorer(frame: &mut Frame, area: Rect, app: &App) {
             Line::styled(" Space C  connect", Style::default().fg(theme().dark_gray)),
             Line::styled(" ?        help", Style::default().fg(theme().dark_gray)),
         ],
-        ConnectionState::Connecting => vec![Line::from(" Connecting…")],
-        ConnectionState::Connected | ConnectionState::Disconnected => app
+        ConnectionState::Connecting if app.catalog.schemas.is_empty() => {
+            vec![Line::from(" Connecting…")]
+        }
+        _ => app
             .explorer_entries()
             .iter()
             .enumerate()
@@ -1135,6 +1162,7 @@ fn draw_completion(frame: &mut Frame, editor_area: Rect, app: &App) {
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     let connection = match app.connection {
+        _ if app.reconnect.is_some() => "RECONNECTING".to_owned(),
         ConnectionState::Disconnected => "DISCONNECTED".to_owned(),
         ConnectionState::Connecting => "CONNECTING".to_owned(),
         ConnectionState::Connected => app
