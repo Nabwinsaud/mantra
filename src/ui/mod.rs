@@ -115,7 +115,27 @@ pub fn draw(frame: &mut Frame, app: &App) {
                     Style::default().fg(theme().red)
                 } else {
                     Style::default()
-                }),
+                })
+                .title_bottom(
+                    app.latest_release
+                        .as_ref()
+                        .map(|latest| {
+                            Line::from(vec![
+                                Span::styled(
+                                    format!(" ↑ Mantra {latest} is available · run "),
+                                    Style::default().fg(theme().yellow),
+                                ),
+                                Span::styled(
+                                    "mantra update ",
+                                    Style::default()
+                                        .fg(theme().yellow)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                            ])
+                            .right_aligned()
+                        })
+                        .unwrap_or_default(),
+                ),
         ),
         outer[0],
     );

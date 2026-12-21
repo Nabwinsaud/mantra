@@ -10,6 +10,7 @@ mod storage;
 mod terminal;
 mod theme;
 mod ui;
+mod update;
 
 use std::{env, io};
 
@@ -21,6 +22,9 @@ use futures_util::StreamExt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if env::args().nth(1).as_deref() == Some("update") {
+        return self_update().await;
+    }
     if env::args()
         .skip(1)
         .any(|argument| handle_info_flag(Some(&argument)))
@@ -53,6 +57,16 @@ async fn main() -> Result<()> {
     if !modern_keyboard {
         app.status_message =
             Some("This terminal cannot send Ctrl-Enter: run with F5, whole buffer with F6".into());
+    }
+
+    // Look for a newer release in the background; never delays startup.
+    let (update_tx, mut update_rx) = tokio::sync::mpsc::channel(1);
+    if app.update_check_due() {
+        tokio::spawn(async move {
+            if let Some(latest) = update::latest_release().await {
+                let _ = update_tx.send(latest).await;
+            }
+        });
     }
 
     let mut input = EventStream::new();
@@ -97,6 +111,7 @@ async fn main() -> Result<()> {
                 }
             }
             Some(event) = database_events.recv() => app.handle_database_event(event),
+            Some(latest) = update_rx.recv() => app.found_latest_release(latest),
             // Heartbeats while connected; the countdown and attempts while reconnecting.
             _ = tokio::time::sleep(app.next_wake().unwrap_or(std::time::Duration::from_secs(3600))),
                 if app.next_wake().is_some() => {
@@ -105,6 +120,30 @@ async fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// `mantra update`: upgrades this copy with the tool that installed it.
+async fn self_update() -> Result<()> {
+    println!("Mantra {} · checking for a newer release…", update::CURRENT);
+    let Some(latest) = update::latest_release().await else {
+        anyhow::bail!("could not reach GitHub to check for a newer release");
+    };
+    if !update::newer(&latest, update::CURRENT) {
+        println!("Mantra {} is the latest release.", update::CURRENT);
+        return Ok(());
+    }
+    let command = update::upgrade_command();
+    if !command.starts_with("brew") && !command.starts_with("sudo") && !command.starts_with("cargo")
+    {
+        println!("Mantra {latest} is available: {command}");
+        return Ok(());
+    }
+    println!("Upgrading to {latest}: {command}");
+    let status = std::process::Command::new("sh")
+        .args(["-c", &command])
+        .status()?;
+    anyhow::ensure!(status.success(), "the upgrade failed ({status})");
     Ok(())
 }
 
@@ -117,7 +156,7 @@ fn handle_info_flag(argument: Option<&str>) -> bool {
         Some("-h" | "--help") => {
             println!(
                 "Mantra — a keyboard-first PostgreSQL terminal IDE\n\n\
-                 Usage: mantra [--read-only] [CONNECTION]\n\n\
+                 Usage: mantra [--read-only] [CONNECTION]\n       mantra update   Upgrade to the latest release\n\n\
                  CONNECTION is a URL (postgres://user@host:5432/db?sslmode=require) or\n\
                  libpq key=value pairs. Without it, DATABASE_URL or PGHOST/PGUSER/PGDATABASE/\n\
                  PGPASSWORD/PGSSLMODE are used. Passwords may come from ~/.pgpass.\n\

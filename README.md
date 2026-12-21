@@ -174,6 +174,9 @@ store passwords; Mantra asks for a password when the server needs one (or reads 
   the matched characters, and `Ctrl-U` clears the search.
 - **Copying over SSH or in tmux** uses the terminal's OSC 52 clipboard when local tools can't reach
   your machine.
+- **Stays current**: the header tells you when a new release is out; `mantra update` upgrades
+  with Homebrew, apt, or cargo, whichever installed it (`MANTRA_NO_UPDATE_CHECK=1` turns the
+  check off).
 - **Reconnects by itself** after a dropped connection or a quietly dead SSH/SSM tunnel, with
   a countdown in the header; `Space c` retries at once. Interrupted queries are never re-run.
 - **Safety**: `DROP`, `TRUNCATE`, `ALTER … DROP` and `DELETE` ask for confirmation first in red;

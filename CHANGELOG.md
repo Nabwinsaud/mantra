@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Update notices: once a day Mantra checks GitHub for a newer release in the background and,
+  when there is one, shows `↑ Mantra X is available · run mantra update` in the header.
+- `mantra update` upgrades Mantra with the tool that installed it: `brew upgrade mantra`,
+  apt (with `sudo`), or `cargo install`.
+
+### Usage and compatibility
+
+- The check is one HTTPS request to the GitHub API a day, made with `curl`; set
+  `MANTRA_NO_UPDATE_CHECK=1` to turn it off.
+
 ## 0.4.1 — 2026-12-21
 
 Mantra now copes with databases behind a bastion or SSM tunnel: it reconnects by itself when the

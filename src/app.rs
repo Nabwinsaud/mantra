@@ -73,6 +73,12 @@ fn schema_cache_key(url: &str) -> String {
     )
 }
 
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 /// An idle connection is checked this often, so a dead tunnel is found before you need it.
 const HEARTBEAT: Duration = Duration::from_secs(30);
 
@@ -391,6 +397,8 @@ pub struct App {
     pub mode: Mode,
     pub connection: ConnectionState,
     pub reconnect: Option<Reconnect>,
+    /// A newer release than this one, when known.
+    pub latest_release: Option<String>,
     /// When the last query failed: a server that kills a busy session reports the query's
     /// error just before the connection ends.
     query_failed_at: Option<Instant>,
@@ -495,6 +503,7 @@ impl App {
             mode: Mode::Normal,
             connection: ConnectionState::Disconnected,
             reconnect: None,
+            latest_release: None,
             query_failed_at: None,
             last_heard: Instant::now(),
             database_name: None,
@@ -577,6 +586,38 @@ impl App {
     }
 
     /// First launch: ask for an editing style, then show the connection picker if needed.
+    /// Shows a newer release found by an earlier check, and says whether to check again.
+    pub fn update_check_due(&mut self) -> bool {
+        if !crate::update::enabled() {
+            return false;
+        }
+        if let Ok(Some(latest)) = self.storage.setting("update.latest") {
+            self.set_latest_release(latest);
+        }
+        let checked = self
+            .storage
+            .setting("update.checked_at")
+            .ok()
+            .flatten()
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .unwrap_or(0);
+        unix_seconds().saturating_sub(checked) >= crate::update::CHECK_EVERY.as_secs()
+    }
+
+    /// Records the result of an update check.
+    pub fn found_latest_release(&mut self, latest: String) {
+        let _ = self.storage.set_setting("update.latest", &latest);
+        let _ = self
+            .storage
+            .set_setting("update.checked_at", &unix_seconds().to_string());
+        self.set_latest_release(latest);
+    }
+
+    fn set_latest_release(&mut self, latest: String) {
+        self.latest_release =
+            crate::update::newer(&latest, crate::update::CURRENT).then_some(latest);
+    }
+
     pub fn start(&mut self, connecting: bool) {
         let chosen = self
             .storage
