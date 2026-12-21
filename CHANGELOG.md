@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.3 — 2026-12-21
+
+Installing or upgrading with Homebrew on a Mac no longer compiles Mantra, so it no longer downloads
+Rust and LLVM (over 400 MB).
+
+### Changed
+
+- Each release now includes ready-built macOS programs for Apple Silicon and Intel, with SHA-256
+  checksums, and the Homebrew formula installs those. Homebrew on Linux, and `--HEAD` installs,
+  still build from source.
+- The program is about 30% smaller (roughly 11 MB instead of 16 MB on Apple Silicon).
+
+### Fixed
+
+- `mantra update` refreshes Homebrew before upgrading, so it no longer misses a release that
+  Homebrew has not heard about yet.
+
 ## 0.4.2 — 2026-12-21
 
 ### Added

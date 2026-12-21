@@ -30,7 +30,7 @@ Install the latest release with Homebrew:
 brew install Nabwinsaud/tap/mantra
 ```
 
-The formula works on macOS and Linux. Debian and Ubuntu users can instead use the signed APT
+On macOS this installs a ready-built program; on Linux the formula builds from source. Debian and Ubuntu users can instead use the signed APT
 repository, and a checksum-verifying installer is available for macOS, Debian, and Ubuntu:
 
 ```sh
