@@ -25,6 +25,9 @@ pub enum Action {
     HealthCheck,
     OpenThemePicker,
     DeleteWordBackward,
+    DeleteToLineStart,
+    /// Moves the result selection by this many rows, clamped to the first and last row.
+    MoveResultRows(isize),
     ToggleComment,
     /// A vim operator (`d`, `c`, `y`) applied over a motion or text object.
     Operate(Operator, Motion),

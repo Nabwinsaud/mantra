@@ -131,11 +131,23 @@ pub const ANALYZE_HINT: &str = "Space X runs EXPLAIN ANALYZE (read-only statemen
 /// The report, or None when `json` is not an EXPLAIN (FORMAT JSON) document.
 /// `indexed` lists `schema.table.column` for every index's leading column, so the report never
 /// suggests an index that already exists.
+fn max_cost(node: &Value) -> f64 {
+    let children = node
+        .get("Plans")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(max_cost);
+    children.fold(number(node, "Total Cost"), f64::max)
+}
+
 pub fn report(json: &str, indexed: &[String]) -> Option<PlanReport> {
     let document: Value = serde_json::from_str(json).ok()?;
     let root = document.get(0)?;
     let plan = root.get("Plan")?;
-    let total = number(plan, "Total Cost").max(f64::EPSILON);
+    // A LIMIT reads only part of its input, so a step below it can cost more than the plan's
+    // total; shares are of the costliest step so none passes 100%.
+    let total = max_cost(plan).max(f64::EPSILON);
     let analyzed = plan.get("Actual Total Time").is_some();
     let mut report = PlanReport {
         cost: number(plan, "Total Cost"),
@@ -445,9 +457,11 @@ fn filter_columns(filter: &str) -> Vec<String> {
         .into_iter()
         .filter(|token| !matches!(token, Token::Whitespace(_)))
         .collect::<Vec<_>>();
-    let mut columns = Vec::new();
+    let mut columns: Vec<(String, bool)> = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         let Token::Word(word) = token else { continue };
+        let equality = tokens.get(index + 1) == Some(&Token::Eq)
+            || (index > 0 && tokens[index - 1] == Token::Eq);
         let after_cast = index > 0 && tokens[index - 1] == Token::DoubleColon;
         let next = tokens.get(index + 1);
         let is_function = next == Some(&Token::LParen);
@@ -464,11 +478,13 @@ fn filter_columns(filter: &str) -> Vec<String> {
         } else {
             word.value.clone()
         };
-        if !columns.contains(&name) {
-            columns.push(name);
+        if !columns.iter().any(|(known, _)| *known == name) {
+            columns.push((name, equality));
         }
     }
-    columns
+    // Equality columns lead an index; one compared by range (`>`, `<`, LIKE) can only end it.
+    columns.sort_by_key(|(_, equality)| !equality);
+    columns.into_iter().map(|(name, _)| name).collect()
 }
 
 /// Columns of `alias` in a join condition, e.g. `(o.user_id = u.id)` with `o` → `user_id`.
@@ -508,6 +524,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_step_passes_a_hundred_percent_under_a_limit() {
+        let json = r#"[{"Plan": {"Node Type": "Limit", "Total Cost": 1645.0, "Plan Rows": 50,
+            "Plans": [{"Node Type": "Sort", "Total Cost": 1655.0, "Plan Rows": 4180}]}}]"#;
+        let report = report(json, &[]).unwrap();
+        assert!(
+            report.steps.iter().all(|step| step.share <= 100.0),
+            "{:?}",
+            report.steps.iter().map(|s| s.share).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn filter_columns_skip_casts_functions_qualifiers_and_literals() {
         assert_eq!(filter_columns("((email)::text = 'a@b.c'::text)"), ["email"]);
         assert_eq!(
@@ -517,8 +545,12 @@ mod tests {
         assert_eq!(filter_columns("(\"userId\" = 3)"), ["\"userId\""]);
         assert_eq!(filter_columns("(created_at > now())"), ["created_at"]);
         assert_eq!(
+            filter_columns("((latency_ms > 30000) AND (state = 'failed'::text))"),
+            ["state", "latency_ms"]
+        );
+        assert_eq!(
             filter_columns("((type IS NOT NULL) AND (date = '2026-01-01'::date))"),
-            ["type", "date"]
+            ["date", "type"]
         );
     }
 

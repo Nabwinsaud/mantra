@@ -208,6 +208,16 @@ pub fn readable(value: &str) -> String {
     }
 }
 
+/// A plain number as PostgreSQL prints one: `42`, `-3.50`, `1e-05`.
+pub fn is_number(value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    digits
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_digit())
+        && digits.parse::<f64>().is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +227,16 @@ mod tests {
             .iter()
             .map(|row| row.iter().map(|cell| (*cell).to_owned()).collect())
             .collect()
+    }
+
+    #[test]
+    fn numbers_are_recognised_for_alignment() {
+        for number in ["42", "-3.50", "0.000100", "1e-05"] {
+            assert!(super::is_number(number), "{number}");
+        }
+        for text in ["", "-", "NaN", "inf", "12a", "2026-12-24", "+1", " 1"] {
+            assert!(!super::is_number(text), "{text}");
+        }
     }
 
     #[test]

@@ -67,11 +67,23 @@ pub fn current(source: &str, cursor: usize) -> &str {
         .collect::<Vec<_>>();
     // An editor cursor commonly sits just after `;`. Treat that position as
     // belonging to the statement that ends at the semicolon, not an empty one.
-    let anchor = if cursor > 0 && source[..cursor].ends_with(';') {
+    let mut anchor = if cursor > 0 && source[..cursor].ends_with(';') {
         cursor - 1
     } else {
         cursor
     };
+    // On a blank line after a statement (the usual spot after typing `;` and Enter), that
+    // statement is the one meant.
+    let rest_of_line = source[cursor..].split('\n').next().unwrap_or("");
+    if let Some(previous) = semicolons
+        .iter()
+        .copied()
+        .rfind(|position| *position < anchor)
+        && source[previous + 1..cursor].trim().is_empty()
+        && rest_of_line.trim().is_empty()
+    {
+        anchor = previous;
+    }
     let start = semicolons
         .iter()
         .copied()
@@ -109,6 +121,14 @@ mod tests {
         let sql = "SELECT 1;\n\nSELECT * FROM users;";
         assert_eq!(current(sql, 4), "SELECT 1;");
         assert_eq!(current(sql, 20), "SELECT * FROM users;");
+    }
+
+    #[test]
+    fn a_blank_line_after_a_statement_selects_it() {
+        let sql = "SELECT 1;\n\nSELECT 2;\n";
+        assert_eq!(current(sql, sql.len()), "SELECT 2;");
+        assert_eq!(current(sql, "SELECT 1;\n".len()), "SELECT 1;");
+        assert_eq!(current(sql, "SELECT 1;\n\n".len()), "SELECT 2;");
     }
 
     #[test]

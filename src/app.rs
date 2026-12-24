@@ -315,6 +315,37 @@ fn at_buffer_position(query: &str, cursor: usize) -> String {
     )
 }
 
+/// The known name within a few typos of `missing` (agnts → agents), if one stands out.
+fn closest_name<'a>(missing: &str, known: &[&'a str]) -> Option<&'a str> {
+    let missing = missing.to_lowercase();
+    let allowed = (missing.chars().count() / 3).clamp(1, 3);
+    known
+        .iter()
+        .filter(|name| !name.eq_ignore_ascii_case(&missing))
+        .map(|name| (edit_distance(&missing, &name.to_lowercase()), *name))
+        .filter(|(distance, _)| *distance <= allowed)
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, name)| name)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, left) in a.chars().enumerate() {
+        let mut current = vec![i + 1];
+        for (j, right) in b.iter().enumerate() {
+            let cost = usize::from(left != *right);
+            current.push(
+                (previous[j] + cost)
+                    .min(previous[j + 1] + 1)
+                    .min(current[j] + 1),
+            );
+        }
+        previous = current;
+    }
+    previous[b.len()]
+}
+
 /// SQL on one line, whitespace collapsed, for list rows.
 fn one_line(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -364,6 +395,10 @@ pub struct ConfirmationDialogState {
     pub kind: ConfirmationKind,
     /// Drawn in red: affects every row or removes structure.
     pub severe: bool,
+    /// For an UPDATE or DELETE: how many rows it would change (planner estimate), or the
+    /// error running it would hit. `None` while waiting, or for statements with no estimate.
+    pub impact: Option<Result<(u64, bool), String>>,
+    pub estimating: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -651,6 +686,37 @@ impl App {
             (Keymap::Standard, Focus::Explorer) => "BROWSE",
             (Keymap::Standard, Focus::Results) => "RESULTS",
         }
+    }
+
+    /// The table or column the user probably meant when PostgreSQL says one does not exist.
+    /// Columns are only offered from tables `sql` mentions.
+    fn did_you_mean(&self, message: &str, sql: &str) -> Option<String> {
+        let (kind, rest) = ["relation \"", "column \""]
+            .iter()
+            .find_map(|kind| message.split_once(kind).map(|(_, rest)| (*kind, rest)))?;
+        let missing = rest.split('"').next()?.rsplit('.').next()?;
+        let known: Vec<&str> = if kind.starts_with("relation") {
+            self.catalog
+                .schemas
+                .iter()
+                .flat_map(|schema| schema.tables.iter().chain(&schema.views))
+                .map(String::as_str)
+                .collect()
+        } else {
+            let words: Vec<String> = sql
+                .split(|character: char| !(character.is_alphanumeric() || character == '_'))
+                .map(str::to_lowercase)
+                .collect();
+            self.completion_items
+                .iter()
+                .filter_map(|item| item.split_once('.'))
+                .filter(|(table, column)| {
+                    !column.contains('.') && words.contains(&table.to_lowercase())
+                })
+                .map(|(_, column)| column)
+                .collect()
+        };
+        closest_name(missing, &known).map(str::to_owned)
     }
 
     pub fn completion_candidates(&self) -> Vec<String> {
@@ -962,12 +1028,27 @@ impl App {
                 } else if let Some(meta) = crate::sql::meta::parse(&statement) {
                     self.run_meta_command(statement.trim(), meta).await;
                 } else if let Some(risk) = crate::sql::risk::assess(&statement) {
+                    let first_word = statement
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    // Kept at its place in the buffer so errors name the editor's line.
+                    let positioned = at_buffer_position(&self.query, self.cursor);
+                    let estimating = matches!(first_word.as_str(), "update" | "delete")
+                        && self
+                            .database
+                            .estimate_rows(positioned.clone())
+                            .await
+                            .is_ok();
                     self.confirmation_dialog = Some(ConfirmationDialogState {
                         title: risk.title.into(),
                         message: risk.message(),
-                        sql: statement,
+                        sql: positioned,
                         kind: ConfirmationKind::ExecuteDestructiveSql,
                         severe: risk.severe,
+                        impact: None,
+                        estimating,
                     });
                 } else {
                     let positioned = at_buffer_position(&self.query, self.cursor);
@@ -998,6 +1079,8 @@ impl App {
                         sql: script,
                         kind: ConfirmationKind::ExecuteDestructiveTransaction,
                         severe: risk.severe,
+                        impact: None,
+                        estimating: false,
                     });
                 } else {
                     self.execute_transaction(script).await;
@@ -1072,6 +1155,8 @@ impl App {
                         sql,
                         kind: ConfirmationKind::OpenDeleteSql,
                         severe: false,
+                        impact: None,
+                        estimating: false,
                     });
                 }
                 Err(message) => self.status_message = Some(message),
@@ -1094,7 +1179,9 @@ impl App {
                 self.cursor = self.query.rfind('\n').map_or(0, |position| position + 1);
             }
             Action::AppendAfterCursor => {
-                self.move_right();
+                if !self.query[self.cursor..].starts_with('\n') {
+                    self.move_right();
+                }
                 self.mode = Mode::Insert;
                 self.focus = Focus::Editor;
             }
@@ -1160,6 +1247,7 @@ impl App {
                     self.inspector = None;
                     self.status_message = None;
                     self.execute_statement(self.query.clone()).await;
+                    self.focus = Focus::Results;
                 }
             }
             Action::SaveQuery => self.save_query(),
@@ -1397,6 +1485,22 @@ impl App {
                 self.insert_typed(character);
                 self.completion_index = 0;
             }
+            Action::MoveResultRows(rows) => {
+                let last = self.result.as_ref().map_or(0, |result| result.rows.len());
+                self.result_row = self
+                    .result_row
+                    .saturating_add_signed(rows)
+                    .min(last.saturating_sub(1));
+            }
+            Action::DeleteToLineStart => {
+                let start = self.line_start();
+                if start < self.cursor {
+                    self.record_edit();
+                    self.query.drain(start..self.cursor);
+                    self.cursor = start;
+                    self.completion_index = 0;
+                }
+            }
             Action::DeleteWordBackward => {
                 if self.cursor > 0 {
                     self.record_edit();
@@ -1420,11 +1524,17 @@ impl App {
                 if !text.is_empty() {
                     self.record_edit();
                 }
-                // Windows line endings and tabs would throw off columns and the cursor.
-                let text = text
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .replace('\t', "    ");
+                let mut text = tidy_paste(&text);
+                let (start, end) = (self.line_start(), self.line_end());
+                let own_line = self.query[start..end].trim().is_empty();
+                if own_line
+                    && text.contains('\n')
+                    && let Ok(formatted) = crate::sql::format::script(&text)
+                    && longest_line(&formatted) <= longest_line(&text).max(100)
+                {
+                    text = formatted;
+                    self.status_message = Some("Pasted and formatted · u undoes".into());
+                }
                 self.query.insert_str(self.cursor, &text);
                 self.cursor += text.len();
                 self.completion_index = 0;
@@ -1510,6 +1620,21 @@ impl App {
         self.last_heard = Instant::now();
         match event {
             DatabaseEvent::Alive => {}
+            DatabaseEvent::RowEstimate { sql, result } => {
+                let result = result.map_err(|error| {
+                    let first = error.lines().next().unwrap_or(&error).to_owned();
+                    match self.did_you_mean(&first, &sql) {
+                        Some(name) => format!("{first} · did you mean {name}?"),
+                        None => first,
+                    }
+                });
+                if let Some(dialog) = self.confirmation_dialog.as_mut()
+                    && dialog.sql == sql
+                {
+                    dialog.estimating = false;
+                    dialog.impact = Some(result);
+                }
+            }
             DatabaseEvent::Connected {
                 database_name,
                 completion_items,
@@ -1680,6 +1805,8 @@ impl App {
                 self.show_result(result);
             }
             DatabaseEvent::QueryFailed(message) => {
+                let hint =
+                    self.did_you_mean(&message, self.running_statement.as_deref().unwrap_or(""));
                 self.query_failed_at = Some(Instant::now());
                 self.query_running = false;
                 self.explaining = false;
@@ -1697,7 +1824,14 @@ impl App {
                         Some(&message),
                     );
                 }
-                self.error = Some(message);
+                self.error = Some(match hint {
+                    // Under the first line, where a short results panel still shows it.
+                    Some(name) => match message.split_once('\n') {
+                        Some((first, rest)) => format!("{first}\nDid you mean {name}?\n{rest}"),
+                        None => format!("{message}\nDid you mean {name}?"),
+                    },
+                    None => message,
+                });
             }
             DatabaseEvent::TableInspected(details) => {
                 self.inspector_loading = false;
@@ -2161,6 +2295,22 @@ impl App {
         }
     }
 
+    /// Adds `text` on its own lines after the statement under the cursor, cursor on its start.
+    fn insert_below_statement(&mut self, text: &str) {
+        self.record_edit();
+        let statement = crate::sql::statement::current(&self.query, self.cursor);
+        let start = (statement.as_ptr() as usize).saturating_sub(self.query.as_ptr() as usize);
+        let end = (start + statement.len()).min(self.query.len());
+        let at = self.query[end..]
+            .find('\n')
+            .map_or(self.query.len(), |offset| end + offset);
+        self.query.insert_str(at, &format!("\n\n{text}"));
+        self.cursor = at + 2;
+        self.focus = Focus::Editor;
+        self.mode = Mode::Normal;
+        self.sync_keymap_mode();
+    }
+
     fn overlay_insert(&mut self, character: char) {
         if let Some(viewer) = &mut self.cell_viewer {
             match character {
@@ -2175,6 +2325,20 @@ impl App {
                     match fixes {
                         Some(fixes) if !fixes.is_empty() => {
                             self.finish_yank(&fixes.join("\n"), "suggested fixes")
+                        }
+                        _ => self.status_message = Some("This plan has no suggested fixes".into()),
+                    }
+                }
+                'a' if viewer.plan.is_some() => {
+                    let fixes = viewer.plan.as_ref().map(crate::plan::PlanReport::fixes);
+                    match fixes {
+                        Some(fixes) if !fixes.is_empty() => {
+                            self.cell_viewer = None;
+                            self.insert_below_statement(&fixes.join("\n"));
+                            self.status_message = Some(
+                                "Suggested fix added below the query · review it, then Space r"
+                                    .into(),
+                            );
                         }
                         _ => self.status_message = Some("This plan has no suggested fixes".into()),
                     }
@@ -3012,7 +3176,7 @@ impl App {
         self.result_row = 0;
         self.result_column = 0;
         self.query_running = true;
-        self.focus = Focus::Results;
+        // Focus stays put: the usual loop is edit, run, edit. Ctrl-J or 3 reaches the results.
         self.running_statement = Some(statement.trim().to_owned());
         if self.database.execute(statement).await.is_err() {
             self.query_running = false;
@@ -3102,7 +3266,6 @@ impl App {
         self.result_row = 0;
         self.result_column = 0;
         self.query_running = true;
-        self.focus = Focus::Results;
         self.running_statement = Some(script.clone());
         if self.database.execute_transaction(script).await.is_err() {
             self.query_running = false;
@@ -3916,6 +4079,43 @@ fn word_around(text: &str, cursor: usize, line_start: usize, line_end: usize) ->
     (start, end)
 }
 
+/// Pasted text with Windows line endings and tabs fixed; multi-line text also loses trailing
+/// spaces, blank lines at either end and the indentation every line shares.
+fn tidy_paste(text: &str) -> String {
+    let text = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    if !text.contains('\n') {
+        return text;
+    }
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let first = lines.iter().position(|line| !line.is_empty());
+    let last = lines.iter().rposition(|line| !line.is_empty());
+    let (Some(first), Some(last)) = (first, last) else {
+        return String::new();
+    };
+    let lines = &lines[first..=last];
+    let indent = lines
+        .iter()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.len() - line.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    lines
+        .iter()
+        .map(|line| line.get(indent..).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn longest_line(text: &str) -> usize {
+    text.lines()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
 fn leading_whitespace(line: &str) -> &str {
     let end = line
         .find(|character: char| character != ' ' && character != '\t')
@@ -3964,6 +4164,33 @@ mod tests {
     fn app() -> App {
         let (database, _events) = DatabaseService::spawn();
         App::new(database)
+    }
+
+    #[test]
+    fn misspelled_names_find_the_one_meant() {
+        let known = ["agents", "agent_runs", "tool_calls"];
+        assert_eq!(closest_name("agnts", &known), Some("agents"));
+        assert_eq!(closest_name("tool_call", &known), Some("tool_calls"));
+        assert_eq!(closest_name("invoices", &known), None);
+        assert_eq!(closest_name("agents", &known), None);
+    }
+
+    #[tokio::test]
+    async fn a_suggested_fix_lands_below_the_statement() {
+        let mut app = app();
+        app.query = "SELECT 1;\nSELECT * FROM t WHERE a = 1;\nSELECT 3;".into();
+        app.cursor = 15;
+        app.insert_below_statement("CREATE INDEX ON t (a);");
+        assert_eq!(
+            app.query,
+            "SELECT 1;\nSELECT * FROM t WHERE a = 1;\n\nCREATE INDEX ON t (a);\nSELECT 3;"
+        );
+        assert!(app.query[app.cursor..].starts_with("CREATE INDEX"));
+        app.update(Action::Undo).await;
+        assert_eq!(
+            app.query,
+            "SELECT 1;\nSELECT * FROM t WHERE a = 1;\nSELECT 3;"
+        );
     }
 
     #[tokio::test]
@@ -4240,8 +4467,54 @@ mod tests {
         app.focus = Focus::Editor;
         app.query.clear();
         app.cursor = 0;
-        app.update(Action::Paste("SELECT\r\n\t1;".into())).await;
-        assert_eq!(app.query, "SELECT\n    1;");
+        // Not valid SQL, so it is only tidied, not formatted.
+        app.update(Action::Paste("SELEC\r\n\t1;".into())).await;
+        assert_eq!(app.query, "SELEC\n    1;");
+    }
+
+    #[tokio::test]
+    async fn a_pasted_statement_is_tidied_and_formatted() {
+        let mut app = app();
+        app.focus = Focus::Editor;
+        app.query.clear();
+        app.cursor = 0;
+        let pasted = "    insert into t (code, note) values\n        ('a', '署名URL')\n    on conflict (code) do update set note = excluded.note;   \n    \n    \n";
+        app.update(Action::Paste(pasted.into())).await;
+        assert!(app.query.starts_with("INSERT INTO t"), "{}", app.query);
+        assert!(app.query.contains("'署名URL'"), "{}", app.query);
+        assert!(app.query.ends_with(';'), "{:?}", app.query);
+        assert_eq!(app.cursor, app.query.len());
+        assert!(!app.query.lines().any(|line| line.ends_with(' ')));
+    }
+
+    #[tokio::test]
+    async fn pasting_into_a_line_keeps_the_text_but_tidies_it() {
+        let mut app = app();
+        app.focus = Focus::Editor;
+        app.query = "SELECT  FROM t;".into();
+        app.cursor = 7;
+        app.update(Action::Paste("id".into())).await;
+        assert_eq!(app.query, "SELECT id FROM t;");
+        app.query.clear();
+        app.cursor = 0;
+        app.update(Action::Paste("  select 1 -- note  \n  from t  \n\n".into()))
+            .await;
+        assert_eq!(app.query, "select 1 -- note\nfrom t");
+    }
+
+    #[tokio::test]
+    async fn mac_line_keys_and_append_at_the_end_of_a_line() {
+        let mut app = app();
+        app.focus = Focus::Editor;
+        app.query = "SELECT 1\nFROM t".into();
+        app.cursor = 4;
+        app.update(Action::MoveLineEnd).await;
+        app.update(Action::AppendAfterCursor).await;
+        assert_eq!(app.cursor, 8, "a at the end of a line stays on it");
+        app.update(Action::DeleteToLineStart).await;
+        assert_eq!(app.query, "\nFROM t");
+        app.update(Action::Undo).await;
+        assert_eq!(app.query, "SELECT 1\nFROM t");
     }
 
     #[tokio::test]
@@ -4804,7 +5077,7 @@ mod tests {
         app.update(Action::RunBufferTransaction).await;
 
         assert!(app.query_running);
-        assert_eq!(app.focus, Focus::Results);
+        assert_eq!(app.focus, Focus::Editor, "running keeps the editor focused");
         assert_eq!(app.running_statement.as_deref(), Some(app.query.as_str()));
     }
 

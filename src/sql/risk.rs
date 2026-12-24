@@ -7,6 +7,34 @@ use sqlparser::{
     tokenizer::{Token, Tokenizer},
 };
 
+/// `SELECT count(*)` over exactly the rows a single-table UPDATE or DELETE would touch, so the
+/// confirmation can say how many; None for joins, CTEs and anything else.
+pub fn count_query(sql: &str) -> Option<String> {
+    use sqlparser::ast::FromTable;
+    let parsed = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let [statement] = parsed.as_slice() else {
+        return None;
+    };
+    let (table, selection) = match statement {
+        Statement::Update(update) if update.from.is_none() && update.table.joins.is_empty() => {
+            (&update.table, update.selection.as_ref())
+        }
+        Statement::Delete(delete) if delete.using.is_none() => match &delete.from {
+            FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)
+                if tables.len() == 1 && tables[0].joins.is_empty() =>
+            {
+                (&tables[0], delete.selection.as_ref())
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(match selection {
+        Some(condition) => format!("SELECT count(*) FROM {} WHERE {condition}", table.relation),
+        None => format!("SELECT count(*) FROM {}", table.relation),
+    })
+}
+
 /// Why a statement needs confirmation, worst first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Risk {
@@ -208,6 +236,26 @@ mod tests {
 
     fn reasons(sql: &str) -> Vec<String> {
         assess(sql).map(|risk| risk.reasons).unwrap_or_default()
+    }
+
+    #[test]
+    fn single_table_writes_become_counts() {
+        assert_eq!(
+            super::count_query("update agents set status = 'paused' where slug = 'forge';")
+                .as_deref(),
+            Some("SELECT count(*) FROM agents WHERE slug = 'forge'")
+        );
+        assert_eq!(
+            super::count_query("DELETE FROM s.t AS x WHERE x.a > 1").as_deref(),
+            Some("SELECT count(*) FROM s.t AS x WHERE x.a > 1")
+        );
+        assert_eq!(
+            super::count_query("delete from t").as_deref(),
+            Some("SELECT count(*) FROM t")
+        );
+        assert!(super::count_query("update t set a = 1 from u where u.id = t.id").is_none());
+        assert!(super::count_query("delete from t using u where u.id = t.id").is_none());
+        assert!(super::count_query("drop table t").is_none());
     }
 
     #[test]

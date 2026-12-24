@@ -808,27 +808,39 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
         let start_column = app.result_column.saturating_sub(1);
         // The first column (usually the id) stays visible while scrolling right.
         let mut visible_columns = Vec::new();
+        let mut column_widths = Vec::new();
         let mut used = 0;
         if start_column > 0 {
             used += column_width(0);
             visible_columns.push(0);
+            column_widths.push(column_width(0));
         }
         let available = area.width.saturating_sub(7) as usize;
         let mut end_column = start_column;
         while end_column < result.columns.len() {
-            let width = column_width(end_column);
-            if used + width > available && end_column > start_column {
-                break;
+            let mut width = column_width(end_column);
+            // Each column also takes the table's 2-character gap before it.
+            let left = available.saturating_sub(used + 2 * (visible_columns.len() + 1));
+            if width > left && end_column > start_column {
+                // Show the next column cut short rather than leave the rest of the row empty.
+                if left < 12 {
+                    break;
+                }
+                width = left;
             }
             used += width;
             visible_columns.push(end_column);
+            column_widths.push(width);
             end_column += 1;
+            if used + 2 * visible_columns.len() >= available {
+                break;
+            }
         }
         let mut widths = vec![Constraint::Length(5)];
         widths.extend(
-            visible_columns
+            column_widths
                 .iter()
-                .map(|column| Constraint::Length(column_width(*column) as u16)),
+                .map(|width| Constraint::Length(*width as u16)),
         );
         let hidden_left = start_column.saturating_sub(1);
         let hidden_right = result.columns.len() - end_column;
@@ -838,12 +850,26 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
             (0, right) => format!("  {right} more ▶"),
             (left, right) => format!("  ◀ {left} · {right} more ▶"),
         };
+        // Numbers line up on the right, as in psql: a column counts when every sampled value is one.
+        let numeric: Vec<bool> = visible_columns
+            .iter()
+            .map(|&column| {
+                let mut values = result
+                    .rows
+                    .iter()
+                    .take(500)
+                    .filter_map(|row| row.get(column))
+                    .filter(|value| value.as_str() != crate::results::NULL)
+                    .peekable();
+                values.peek().is_some() && values.all(|value| crate::results::is_number(value))
+            })
+            .collect();
         let block = panel_block(
             &format!("Results{position}{scroll_hint}"),
             app.focus == Focus::Results,
         );
-        let header = Row::new(
-            std::iter::once(Cell::from("#")).chain(visible_columns.iter().map(|&column| {
+        let header = Row::new(std::iter::once(Cell::from("#")).chain(
+            visible_columns.iter().enumerate().map(|(index, &column)| {
                 let value = &result.columns[column];
                 let arrow = match app.result_sort {
                     Some((sorted, crate::results::SortDirection::Ascending))
@@ -858,9 +884,14 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
                     }
                     _ => "",
                 };
-                Cell::from(format!("{value}{arrow}"))
-            })),
-        )
+                let label = Line::from(format!("{value}{arrow}"));
+                Cell::from(if numeric[index] {
+                    label.right_aligned()
+                } else {
+                    label
+                })
+            }),
+        ))
         .style(
             Style::default()
                 .fg(theme().black)
@@ -880,27 +911,38 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
             .map(|(row_index, row)| {
                 let number = Cell::from((row_index + 1).to_string())
                     .style(Style::default().fg(theme().dark_gray));
-                let cells = visible_columns.iter().filter_map(|&column_index| {
-                    let value = row.get(column_index)?;
-                    Some({
-                        let style =
-                            if row_index == app.result_row && column_index == app.result_column {
-                                Style::default()
-                                    .fg(theme().black)
-                                    .bg(theme().yellow)
-                                    .add_modifier(Modifier::BOLD)
-                            } else if row_index == app.result_row {
-                                Style::default().bg(theme().highlight)
-                            } else if value == crate::results::NULL {
-                                Style::default()
-                                    .fg(theme().dark_gray)
-                                    .add_modifier(Modifier::ITALIC)
-                            } else {
-                                Style::default()
-                            };
-                        Cell::from(crate::results::on_screen(value)).style(style)
-                    })
-                });
+                let cells =
+                    visible_columns
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, &column_index)| {
+                            let value = row.get(column_index)?;
+                            Some({
+                                let style = if row_index == app.result_row
+                                    && column_index == app.result_column
+                                {
+                                    Style::default()
+                                        .fg(theme().black)
+                                        .bg(theme().yellow)
+                                        .add_modifier(Modifier::BOLD)
+                                } else if row_index == app.result_row {
+                                    Style::default().bg(theme().highlight)
+                                } else if value == crate::results::NULL {
+                                    Style::default()
+                                        .fg(theme().dark_gray)
+                                        .add_modifier(Modifier::ITALIC)
+                                } else {
+                                    Style::default()
+                                };
+                                let text = Line::from(crate::results::on_screen(value));
+                                Cell::from(if numeric[index] {
+                                    text.right_aligned()
+                                } else {
+                                    text
+                                })
+                                .style(style)
+                            })
+                        });
                 Row::new(std::iter::once(number).chain(cells))
             });
         frame.render_widget(
@@ -1503,6 +1545,19 @@ fn draw_close_tab_dialog(frame: &mut Frame, app: &App) {
 
 /// Confirmation before SQL that deletes or rewrites data: a severity banner, the reasons as a
 /// list, the highlighted SQL, and the two choices as buttons.
+/// `16693` → `16,693`.
+fn thousands(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 fn draw_confirmation_dialog(frame: &mut Frame, app: &App) {
     use crate::app::ConfirmationKind;
     let Some(dialog) = &app.confirmation_dialog else {
@@ -1522,7 +1577,8 @@ fn draw_confirmation_dialog(frame: &mut Frame, app: &App) {
     let sql_lines = dialog.sql.trim().lines().count();
     let reasons = dialog.message.lines().collect::<Vec<_>>();
     let more = usize::from(sql_lines > SQL_LINES);
-    let height = (reasons.len() + sql_lines.min(SQL_LINES) + more + 10) as u16;
+    let impact_line = usize::from(dialog.estimating || dialog.impact.is_some());
+    let height = (reasons.len() + sql_lines.min(SQL_LINES) + more + impact_line + 10) as u16;
     let area = centered_fixed(88, height, frame.area());
     clear(frame, area);
     let block = Block::default()
@@ -1573,6 +1629,43 @@ fn draw_confirmation_dialog(frame: &mut Frame, app: &App) {
         lines.push(Line::from(vec![
             Span::styled(bullet, Style::default().fg(accent)),
             Span::styled((*reason).to_owned(), style),
+        ]));
+    }
+    let impact = match &dialog.impact {
+        _ if dialog.estimating => Some((
+            "  …  ",
+            "Estimating how many rows this changes".to_owned(),
+            theme().dim,
+        )),
+        Some(Ok((0, true))) => Some((
+            "  ✗  ",
+            "No rows match the WHERE clause · nothing will change".to_owned(),
+            theme().red,
+        )),
+        Some(Ok((rows, exact))) => Some((
+            if *exact { "  ●  " } else { "  ≈  " },
+            format!(
+                "{}{} {} will change{}",
+                if *exact { "" } else { "About " },
+                thousands(*rows),
+                if *rows == 1 { "row" } else { "rows" },
+                if *exact { "" } else { " (planner estimate)" }
+            ),
+            accent,
+        )),
+        Some(Err(error)) => Some(("  ✗  ", format!("This will fail: {error}"), theme().red)),
+        None => None,
+    };
+    if let Some((mark, text, color)) = impact {
+        lines.push(Line::from(vec![
+            Span::styled(
+                mark,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                text,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
         ]));
     }
     lines.push(Line::default());
@@ -2137,6 +2230,8 @@ fn draw_plan_report(frame: &mut Frame, plan: &crate::plan::PlanReport, scroll: u
             Span::styled(" copy report   ", dim),
             Span::styled("f", key),
             Span::styled(" copy fixes   ", dim),
+            Span::styled("a", key),
+            Span::styled(" add fixes to query   ", dim),
             Span::styled("Esc", key),
             Span::styled(" close ", dim),
         ]))
@@ -2699,6 +2794,13 @@ mod wrap_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thousands_are_grouped() {
+        assert_eq!(super::thousands(7), "7");
+        assert_eq!(super::thousands(16693), "16,693");
+        assert_eq!(super::thousands(1234567), "1,234,567");
+    }
 
     #[test]
     fn editor_content_has_one_blank_row_below_tabs() {

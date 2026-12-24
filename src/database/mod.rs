@@ -178,6 +178,12 @@ pub enum DatabaseEvent {
     SchemaDiagramFailed(String),
     /// The server answered a heartbeat.
     Alive,
+    /// How many rows `sql` would change, or the error running it would hit.
+    RowEstimate {
+        sql: String,
+        /// Rows, and whether that is an exact count rather than the planner's estimate.
+        result: Result<(u64, bool), String>,
+    },
 }
 
 enum DatabaseCommand {
@@ -195,6 +201,8 @@ enum DatabaseCommand {
     },
     LoadSchemaDiagram,
     Ping,
+    /// Plans (never runs) an UPDATE or DELETE to estimate how many rows it changes.
+    EstimateRows(String),
 }
 
 /// How long a heartbeat may go unanswered before the connection counts as lost.
@@ -461,6 +469,53 @@ impl DatabaseService {
                         };
                         let _ = events_tx.send(event).await;
                     }
+                    DatabaseCommand::EstimateRows(sql) => {
+                        let Some(active_client) = client.as_ref() else {
+                            continue;
+                        };
+                        // Plain EXPLAIN plans the statement; it never executes it.
+                        let explain =
+                            format!("EXPLAIN (FORMAT JSON) {}", sql.trim().trim_end_matches(';'));
+                        let mut result = match active_client.query_one(explain.as_str(), &[]).await
+                        {
+                            Ok(row) => row
+                                .try_get::<_, serde_json::Value>(0)
+                                .map_err(|error| safe_error(&error))
+                                .and_then(|plan| {
+                                    planned_rows(&plan)
+                                        .map(|rows| (rows, false))
+                                        .ok_or_else(|| "no estimate".to_owned())
+                                }),
+                            Err(error) => Err(safe_error(&error)),
+                        };
+                        // An exact count when it is cheap: read-only and cut off after 2s.
+                        if result.is_ok()
+                            && let Some(count) = crate::sql::risk::count_query(&sql)
+                        {
+                            let batch = format!(
+                                "BEGIN READ ONLY; SET LOCAL statement_timeout = '2s'; {count}; COMMIT"
+                            );
+                            match active_client.simple_query(&batch).await {
+                                Ok(messages) => {
+                                    let exact = messages.iter().find_map(|message| match message {
+                                        tokio_postgres::SimpleQueryMessage::Row(row) => {
+                                            row.get(0)?.parse::<u64>().ok()
+                                        }
+                                        _ => None,
+                                    });
+                                    if let Some(rows) = exact {
+                                        result = Ok((rows, true));
+                                    }
+                                }
+                                Err(_) => {
+                                    let _ = active_client.batch_execute("ROLLBACK").await;
+                                }
+                            }
+                        }
+                        let _ = events_tx
+                            .send(DatabaseEvent::RowEstimate { sql, result })
+                            .await;
+                    }
                     DatabaseCommand::LoadSchemaDiagram => {
                         let Some(active_client) = client.as_ref() else {
                             let _ = events_tx
@@ -544,6 +599,13 @@ impl DatabaseService {
     pub async fn ping(&self) -> Result<(), mpsc::error::SendError<()>> {
         self.commands
             .send(DatabaseCommand::Ping)
+            .await
+            .map_err(|_| mpsc::error::SendError(()))
+    }
+
+    pub async fn estimate_rows(&self, sql: String) -> Result<(), mpsc::error::SendError<()>> {
+        self.commands
+            .send(DatabaseCommand::EstimateRows(sql))
             .await
             .map_err(|_| mpsc::error::SendError(()))
     }
@@ -1105,6 +1167,17 @@ fn error_location(sql: &str, position: usize) -> String {
         &sql[line_start..line_end],
         " ".repeat(column - 1)
     )
+}
+
+/// Rows an UPDATE/DELETE plan expects to touch: the input of its ModifyTable node.
+fn planned_rows(plan: &serde_json::Value) -> Option<u64> {
+    let root = plan.get(0)?.get("Plan")?;
+    let node = if root.get("Node Type").and_then(|kind| kind.as_str()) == Some("ModifyTable") {
+        root.get("Plans")?.get(0)?
+    } else {
+        root
+    };
+    node.get("Plan Rows")?.as_f64().map(|rows| rows as u64)
 }
 
 fn safe_error(error: &tokio_postgres::Error) -> String {
@@ -1802,6 +1875,14 @@ mod tests {
             raw.extend_from_slice(&digit.to_be_bytes());
         }
         raw
+    }
+
+    #[test]
+    fn update_plans_report_the_rows_they_would_change() {
+        let plan = serde_json::json!([{"Plan": {"Node Type": "ModifyTable", "Plan Rows": 0,
+            "Plans": [{"Node Type": "Seq Scan", "Plan Rows": 16693}]}}]);
+        assert_eq!(super::planned_rows(&plan), Some(16693));
+        assert_eq!(super::planned_rows(&serde_json::json!([])), None);
     }
 
     #[test]

@@ -1,11 +1,13 @@
 //! Tells you when a newer Mantra is out, and how to upgrade the copy you installed.
-//! One GitHub request a day at most, in the background; `MANTRA_NO_UPDATE_CHECK=1` turns it off.
+//! At most one GitHub request every 12 hours, in the background; `MANTRA_NO_UPDATE_CHECK=1` turns it off.
 
 use std::{path::Path, time::Duration};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const LATEST_URL: &str = "https://api.github.com/repos/Nabwinsaud/mantra/releases/latest";
-pub const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+// Redirects to `/releases/tag/vX.Y.Z`. Unlike api.github.com it has no 60-an-hour limit per
+// address, which offices and shared networks use up.
+const LATEST_URL: &str = "https://github.com/Nabwinsaud/mantra/releases/latest";
+pub const CHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 
 pub fn enabled() -> bool {
     std::env::var_os("MANTRA_NO_UPDATE_CHECK").is_none()
@@ -16,11 +18,13 @@ pub async fn latest_release() -> Option<String> {
     // curl ships with macOS and every supported Linux; no HTTP stack to carry for one request.
     let output = tokio::process::Command::new("curl")
         .args([
-            "-fsSL",
+            "-fsS",
             "-m",
             "5",
-            "-H",
-            "Accept: application/vnd.github+json",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{redirect_url}",
             LATEST_URL,
         ])
         .kill_on_drop(true)
@@ -30,9 +34,13 @@ pub async fn latest_release() -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let release: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    let tag = release.get("tag_name")?.as_str()?;
-    Some(tag.trim_start_matches('v').to_owned())
+    release_from_redirect(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn release_from_redirect(location: &str) -> Option<String> {
+    let tag = location.trim().rsplit_once("/releases/tag/")?.1;
+    let version = tag.trim_start_matches('v');
+    parts(version).map(|_| version.to_owned())
 }
 
 fn parts(version: &str) -> Option<(u64, u64, u64)> {
@@ -73,6 +81,14 @@ fn upgrade_command_for(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_comes_from_the_release_redirect() {
+        let url = "https://github.com/Nabwinsaud/mantra/releases/tag/v0.4.3";
+        assert_eq!(release_from_redirect(url).as_deref(), Some("0.4.3"));
+        assert_eq!(release_from_redirect(""), None);
+        assert_eq!(release_from_redirect("https://github.com/login"), None);
+    }
 
     #[test]
     fn only_newer_stable_releases_count() {

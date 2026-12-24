@@ -1,5 +1,49 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Pasting a complete statement onto an empty line formats it; any other multi-line paste loses
+  trailing spaces, surrounding blank lines and shared indentation. `u` undoes the paste.
+- Formatting (paste and `Space f`) puts `ON CONFLICT`, `DO UPDATE SET` (one assignment per line),
+  `ORDER BY`, `LIMIT`, `OFFSET` and `RETURNING` on their own lines and leaves no trailing spaces.
+- Mantra looks for a newer release every 12 hours instead of once a day.
+
+### Added
+
+- The confirmation for an UPDATE or DELETE says how many rows it will change: an exact count for
+  single-table statements (a read-only `count(*)`, stopped after 2 seconds), otherwise the
+  planner's estimate. It warns in red when no rows match or when the statement would fail, for
+  example on a misspelled table, before anything runs.
+- Errors about a missing table or column suggest the name you probably meant
+  (`Did you mean display_name?`), from the tables in the statement.
+- `a` in the query-plan window adds the suggested fixes below the query in the editor.
+
+### Fixed
+
+- Numeric result columns are right-aligned so digits line up.
+- Errors from a confirmed UPDATE/DELETE name the line in the editor, not line 1 of the statement.
+- Query-plan shares no longer exceed 100% under a LIMIT.
+- Autocomplete no longer pops up after `AS`, where you are naming a column, and no longer offers
+  functions that only contain the typed word mid-name (`total` → `pg_total_relation_size()`)
+  unless asked with Ctrl-Space, so Enter at the end of a line makes a new line.
+- Running with the cursor on the blank line after a statement runs that statement instead of
+  reporting that there is none.
+- Running a query keeps the editor focused, so the next edit does not land in the results as
+  commands; `Ctrl-J` or `3` moves to the results. Table previews still open the results.
+- Results can be paged: `G`/`End` last row, `gg`/`Home` first, `Ctrl-D`/`Ctrl-U` half a page,
+  `PageDown`/`PageUp` and `Ctrl-F`/`Ctrl-B` a page.
+- Results use the whole width: the next column is shown cut short instead of leaving the rest
+  of the row empty.
+- Index advice in the query plan puts columns compared with `=` before range comparisons, the
+  order an index can actually use.
+- macOS line keys work while typing: Cmd-Left/Right (sent as Ctrl-A/E) go to the start/end of
+  the line, Cmd-Backspace (Ctrl-U) deletes to the start, Option-Left/Right move by word.
+- `a` at the end of a line no longer jumps to the start of the next line.
+- Update notices never appeared on networks that had used up GitHub's API limit (60 requests
+  an hour per address); the check now reads the release page, which has no such limit.
+
 ## 0.4.3 — 2026-12-21
 
 Installing or upgrading with Homebrew on a Mac no longer compiles Mantra, so it no longer downloads

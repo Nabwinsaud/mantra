@@ -58,6 +58,9 @@ fn standard_editor_key(key: KeyEvent) -> Option<Action> {
     }
 }
 
+/// Rows one page key moves in results; about one screen on a typical terminal.
+const RESULT_PAGE: isize = 20;
+
 pub fn map_key(
     key: KeyEvent,
     sequence: &mut Option<char>,
@@ -202,6 +205,10 @@ pub fn map_key(
     if mode == Mode::Insert && key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
             KeyCode::Char('w') => Some(Action::DeleteWordBackward),
+            // macOS terminals send Cmd-Left/Right/Backspace as Ctrl-A/E/U.
+            KeyCode::Char('a') => Some(Action::MoveLineStart),
+            KeyCode::Char('e') => Some(Action::MoveLineEnd),
+            KeyCode::Char('u') => Some(Action::DeleteToLineStart),
             // Ctrl-/ arrives as `/`, `_` or `7` depending on the terminal.
             KeyCode::Char('/' | '_' | '7') => Some(Action::ToggleComment),
             KeyCode::Char(' ') => Some(Action::TriggerCompletion),
@@ -230,6 +237,16 @@ pub fn map_key(
         return match key.code {
             KeyCode::Char('n') if key.modifiers == KeyModifiers::CONTROL => Some(Action::MoveDown),
             KeyCode::Char('p') if key.modifiers == KeyModifiers::CONTROL => Some(Action::MoveUp),
+            KeyCode::Char(page @ ('d' | 'u' | 'f' | 'b'))
+                if focus == Focus::Results && key.modifiers == KeyModifiers::CONTROL =>
+            {
+                Some(Action::MoveResultRows(match page {
+                    'd' => RESULT_PAGE / 2,
+                    'u' => -RESULT_PAGE / 2,
+                    'f' => RESULT_PAGE,
+                    _ => -RESULT_PAGE,
+                }))
+            }
             _ => None,
         };
     }
@@ -241,6 +258,7 @@ pub fn map_key(
                 ('y', KeyCode::Char('a')) => return Some(Action::YankTableAiPrompt),
                 ('y', KeyCode::Char('c')) => return Some(Action::YankResultColumn),
                 ('d', KeyCode::Char('d')) => return Some(Action::RequestDeleteResultRow),
+                ('g', KeyCode::Char('g')) => return Some(Action::MoveResultRows(isize::MIN)),
                 _ => {}
             }
         }
@@ -251,6 +269,14 @@ pub fn map_key(
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(Action::MoveUp)
             }
+            KeyCode::Char('G') | KeyCode::End => Some(Action::MoveResultRows(isize::MAX)),
+            KeyCode::Home => Some(Action::MoveResultRows(isize::MIN)),
+            KeyCode::Char('g') if key.modifiers.is_empty() => {
+                *sequence = Some('g');
+                None
+            }
+            KeyCode::PageDown => Some(Action::MoveResultRows(RESULT_PAGE)),
+            KeyCode::PageUp => Some(Action::MoveResultRows(-RESULT_PAGE)),
             KeyCode::Char('p') if key.modifiers.is_empty() => Some(Action::PreviewInspectedTable),
             KeyCode::Char('[') => Some(Action::PreviousInspectorSection),
             KeyCode::Char(']') => Some(Action::NextInspectorSection),
@@ -331,6 +357,13 @@ pub fn map_key(
                 Some(Action::MoveWordBackward)
             }
             KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
+                Some(Action::MoveWordForward)
+            }
+            // Option-Left/Right arrive as Alt-B/F in most macOS terminals.
+            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) => {
+                Some(Action::MoveWordBackward)
+            }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::ALT) => {
                 Some(Action::MoveWordForward)
             }
             KeyCode::Left => Some(Action::MoveLeft),
@@ -590,6 +623,85 @@ mod tests {
         assert_eq!(keys("D"), operate(Operator::Delete, Motion::LineEnd));
         assert_eq!(keys("C"), operate(Operator::Change, Motion::LineEnd));
         assert_eq!(keys("p"), Some(Action::PasteAfter));
+        for keymap in [Keymap::Vim, Keymap::Standard] {
+            let press = |code, modifiers| KeyEvent::new(code, modifiers);
+            let map = |key, sequence: &mut Option<char>| {
+                map_key(
+                    key,
+                    sequence,
+                    Mode::Normal,
+                    Focus::Results,
+                    false,
+                    false,
+                    keymap,
+                )
+            };
+            let mut sequence = None;
+            for (key, rows) in [
+                (press(KeyCode::Char('G'), KeyModifiers::SHIFT), isize::MAX),
+                (press(KeyCode::End, KeyModifiers::NONE), isize::MAX),
+                (press(KeyCode::Home, KeyModifiers::NONE), isize::MIN),
+                (press(KeyCode::PageDown, KeyModifiers::NONE), RESULT_PAGE),
+                (
+                    press(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                    RESULT_PAGE / 2,
+                ),
+                (
+                    press(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                    -RESULT_PAGE / 2,
+                ),
+            ] {
+                assert_eq!(
+                    map(key, &mut sequence),
+                    Some(Action::MoveResultRows(rows)),
+                    "{keymap:?} {key:?}"
+                );
+            }
+            let g = press(KeyCode::Char('g'), KeyModifiers::NONE);
+            assert_eq!(map(g, &mut sequence), None);
+            assert_eq!(
+                map(g, &mut sequence),
+                Some(Action::MoveResultRows(isize::MIN)),
+                "{keymap:?} gg"
+            );
+        }
+        for keymap in [Keymap::Vim, Keymap::Standard] {
+            let mut sequence = None;
+            let press = |code, modifiers| KeyEvent::new(code, modifiers);
+            for (key, action) in [
+                (
+                    press(KeyCode::Char('a'), KeyModifiers::CONTROL),
+                    Action::MoveLineStart,
+                ),
+                (
+                    press(KeyCode::Char('e'), KeyModifiers::CONTROL),
+                    Action::MoveLineEnd,
+                ),
+                (
+                    press(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                    Action::DeleteToLineStart,
+                ),
+                (
+                    press(KeyCode::Char('b'), KeyModifiers::ALT),
+                    Action::MoveWordBackward,
+                ),
+                (
+                    press(KeyCode::Char('f'), KeyModifiers::ALT),
+                    Action::MoveWordForward,
+                ),
+            ] {
+                let mapped = map_key(
+                    key,
+                    &mut sequence,
+                    Mode::Insert,
+                    Focus::Editor,
+                    false,
+                    false,
+                    keymap,
+                );
+                assert_eq!(mapped, Some(action), "{keymap:?} {key:?}");
+            }
+        }
         assert_eq!(keys("P"), Some(Action::PasteBefore));
         assert_eq!(keys("gcc"), Some(Action::ToggleComment));
         assert_eq!(keys("gg"), Some(Action::GoToFirstLine));

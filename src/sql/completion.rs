@@ -442,6 +442,10 @@ pub fn candidates(
     let statement = crate::sql::statement::current(source, cursor);
     let relations = referenced_relations(statement);
     let before_prefix = &source[..cursor - needle.len()];
+    // After AS the user is naming something; a suggestion there only steals Enter.
+    if !forced && follows_as(before_prefix) {
+        return Vec::new();
+    }
     let expects_relation = expects_relation(before_prefix);
     if !expects_relation && needle.contains('.') {
         return candidates_for_qualifier(needle, schema_items, &relations).unwrap_or_default();
@@ -513,11 +517,13 @@ pub fn candidates(
         for (item, score) in pattern.match_list(items.iter(), &mut matcher) {
             let lower = item.to_lowercase();
             let prefix = lower.starts_with(&lowered);
+            // Words inside a name (`total` in pg_total_relation_size) only when asked for.
             if strict
                 && !prefix
-                && !lower
-                    .split(['_', ' ', '('])
-                    .any(|word| word.starts_with(&lowered))
+                && (!forced
+                    || !lower
+                        .split(['_', ' ', '('])
+                        .any(|word| word.starts_with(&lowered)))
             {
                 continue;
             }
@@ -544,6 +550,16 @@ pub fn candidates(
 }
 
 const LIMIT: usize = 10;
+
+fn follows_as(source: &str) -> bool {
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, source).tokenize() else {
+        return false;
+    };
+    matches!(
+        tokens.iter().rev().find(|token| !matches!(token, Token::Whitespace(_))),
+        Some(Token::Word(word)) if word.keyword == Keyword::AS
+    )
+}
 
 fn expects_relation(source: &str) -> bool {
     let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, source).tokenize() else {
@@ -795,6 +811,27 @@ fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_suggestions_while_naming_and_no_mid_name_matches_unasked() {
+        let tables = vec!["agent_runs".to_owned()];
+        let sql = "select count(*) as total";
+        assert!(candidates(sql, sql.len(), &[], &tables, &[], false).is_empty());
+        let sql = "select count(*) as total from agent_runs";
+        let cursor = "select count(*) as total".len();
+        assert!(candidates(sql, cursor, &[], &tables, &[], false).is_empty());
+        let sql = "select total";
+        let typed = candidates(sql, sql.len(), &[], &[], &[], false);
+        assert!(
+            !typed.iter().any(|item| item.starts_with("pg_total")),
+            "{typed:?}"
+        );
+        let asked = candidates(sql, sql.len(), &[], &[], &[], true);
+        assert!(
+            asked.iter().any(|item| item.starts_with("pg_total")),
+            "{asked:?}"
+        );
+    }
 
     #[test]
     fn qualified_relation_positions_never_offer_columns() {

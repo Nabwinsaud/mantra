@@ -163,7 +163,8 @@ store passwords; Mantra asks for a password when the server needs one (or reads 
 - **psql habits**: `\dt`, `\dv`, `\di`, `\ds`, `\df`, `\dn`, `\du`, `\l`, `\conninfo`
   (each with an optional `pattern*`), `\d NAME` for a table's structure, `\health`, and `\q` to
   quit.
-- **Results**: `Enter` shows the full cell (JSON pretty-printed), `r` shows the whole row as a
+- **Results**: `j`/`k` move a row, `Ctrl-D`/`Ctrl-U` half a page, `PageDown`/`PageUp` a page,
+  `G`/`End` and `gg`/`Home` the last and first row. `Enter` shows the full cell (JSON pretty-printed), `r` shows the whole row as a
   record, `s` sorts by the selected column, `/` filters rows, `x` exports as CSV, TSV, JSON, or
   Markdown to the clipboard or a file. `y` / `yy` / `yc` / `ya` copy the cell, row, column, or
   every visible row. The first column stays pinned while scrolling right. SQL NULL shows as
@@ -213,7 +214,7 @@ store passwords; Mantra asks for a password when the server needs one (or reads 
 - `Ctrl-Space` in INSERT mode: show context-aware columns or relations
 - `Ctrl-n` / `Ctrl-p`: select the next / previous completion
 - `Enter` in INSERT mode: accept completion, or insert a newline when none is shown
-- `Ctrl-Enter` or `<leader>r`: run the statement under the cursor and focus Results
+- `Ctrl-Enter` or `<leader>r`: run the statement under the cursor (you stay in the editor; `Ctrl-J` or `3` moves to Results)
 - `Ctrl-Shift-Enter` or `<leader>R`: run the complete buffer in one atomic transaction
 - `Ctrl-s`: save the current query; the first save asks for a name
 - `Ctrl-n` in the NORMAL SQL editor, or `<leader>n`: open a new empty query tab
