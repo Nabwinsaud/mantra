@@ -424,7 +424,7 @@ impl QueryTab {
     pub fn is_modified(&self) -> bool {
         self.saved_snapshot
             .as_deref()
-            .map_or_else(|| !self.query.is_empty(), |saved| saved != self.query)
+            .map_or(!self.query.is_empty(), |saved| saved != self.query)
     }
 }
 
@@ -1883,7 +1883,7 @@ impl App {
     pub fn active_query_is_modified(&self) -> bool {
         self.saved_query_snapshot
             .as_deref()
-            .map_or_else(|| !self.query.is_empty(), |saved| saved != self.query)
+            .map_or(!self.query.is_empty(), |saved| saved != self.query)
     }
 
     fn sync_active_query_tab(&mut self) {
